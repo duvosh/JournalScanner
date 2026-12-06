@@ -2,7 +2,7 @@
 //! Teknik açıklamanın YERİNE geçmez; raporda teknik ayrıntı aynen altında durur.
 
 use crate::data::SIGNATURES;
-use crate::jar::{Finding, ScanResult};
+use crate::jar::{Finding, MixinInfo, Row, ScanResult, Unit};
 
 fn signature_label(key: &str) -> Option<&'static str> {
     SIGNATURES.iter().find(|s| s.key == key).map(|s| s.label)
@@ -166,9 +166,100 @@ pub fn verdict_summary(r: &ScanResult) -> String {
     }
 }
 
+/// Bir kanıt biriminin (unit) yeri: hangi sınıf dosyası, hangi metot ve sınıf mixin ise ne değiştirdiği.
+/// Dönüş: ("com/x/Y.class  ->  foo() metodu", Some("Mixin sınıfı: ... değiştirir")).
+pub fn unit_place(u: &Unit, mixins: &[MixinInfo]) -> (String, Option<String>) {
+    let cls = u
+        .groups
+        .iter()
+        .flatten()
+        .map(|r| r.cls.as_str())
+        .find(|c| !c.is_empty() && *c != "-")
+        .unwrap_or("")
+        .replace('.', "/");
+    if cls.is_empty() {
+        let what = if u.unit == "jar" {
+            "dosyanın geneli (birden çok sınıf)".to_string()
+        } else {
+            u.unit.clone()
+        };
+        return (what, None);
+    }
+    let dotted = cls.replace('/', ".");
+    let method = u
+        .unit
+        .strip_prefix(&format!("{dotted}."))
+        .filter(|m| !m.contains('.'))
+        .map(|m| m.to_string());
+    let mut place = format!("{cls}.class");
+    if let Some(m) = method {
+        let shown = if m.starts_with("lambda$") {
+            format!("{m}() (iç fonksiyon / lambda)")
+        } else {
+            format!("{m}() metodu")
+        };
+        place.push_str(&format!("  ->  {shown}"));
+    }
+    let role = mixins
+        .iter()
+        .find(|m| m.cls.replace('.', "/") == cls)
+        .map(|m| {
+            if m.targets.is_empty() {
+                "Mixin sınıfı: oyun açılırken Minecraft'ın koduna yerleştirilir ve davranışını değiştirir.".to_string()
+            } else {
+                let t: Vec<String> = m
+                    .targets
+                    .iter()
+                    .map(|t| t.rsplit(['/', '.']).next().unwrap_or(t).to_string())
+                    .collect();
+                format!(
+                    "Mixin sınıfı: oyun açılırken Minecraft'ın {} sınıfının koduna yerleştirilir ve davranışını değiştirir.",
+                    t.join(", ")
+                )
+            }
+        });
+    (place, role)
+}
+
+/// Kanıt satırının altına yazılacak "bu kod ne işe yarar" açıklaması (bilinmiyorsa boş).
+pub fn evidence_note(r: &Row) -> String {
+    let c = crate::concepts::concept_tr(&r.concept);
+    if !c.is_empty() {
+        return c;
+    }
+    if r.kind == "hint" && r.detail.contains("(kod içindeki metin)") {
+        return "Hile özelliğinin adı kodun içinde yazı olarak geçiyor.".to_string();
+    }
+    if r.kind == "hint" && r.detail.contains("(sınıf/metot/alan adı)") {
+        return "Hile özelliğinin adı sınıf / metot / değişken adı olarak kullanılmış.".to_string();
+    }
+    String::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unit_place_and_notes() {
+        let mut u = Unit::default();
+        u.unit = "com.example.A.onTick".to_string();
+        let mut r = Row::default();
+        r.cls = "com/example/A".to_string();
+        r.kind = "call".to_string();
+        r.concept = "M_ATTACK_ENTITY".to_string();
+        u.groups.push(vec![r.clone()]);
+        let mut mx = MixinInfo::default();
+        mx.cls = "com/example/A".to_string();
+        mx.targets = vec!["net/minecraft/client/MinecraftClient".to_string()];
+        let (p, role) = unit_place(&u, &[mx]);
+        assert_eq!(p, "com/example/A.class  ->  onTick() metodu");
+        assert!(role.unwrap().contains("MinecraftClient"));
+        assert!(evidence_note(&r).contains("vurma"));
+        u.unit = "jar".to_string();
+        u.groups.clear();
+        assert!(unit_place(&u, &[]).0.contains("geneli"));
+    }
 
     fn f(key: &str, label: &str, cat: &str) -> Finding {
         let mut x = Finding::default();

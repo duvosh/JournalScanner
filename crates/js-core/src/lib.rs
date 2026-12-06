@@ -3,12 +3,15 @@
 pub mod browser;
 pub mod classfile;
 pub mod client;
+pub mod concepts;
 pub mod content;
 pub mod data;
 pub mod devices;
+pub mod disasm;
 pub mod disk;
 pub mod dllscan;
 pub mod events;
+pub mod inspect;
 pub mod jar;
 pub mod journal;
 pub mod json;

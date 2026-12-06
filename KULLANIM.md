@@ -120,6 +120,24 @@ Sol menüden bir kategori seçin (örneğin **Mod Taraması**) ve sayfanın üst
 - **Arama kutusu:** Listede ad, karar ya da yol ile arama yapar.
 - **Renkli düğmeler (Kesin, Yasaklı, Şüpheli, Temiz):** Kapattığınız renk listeden gizlenir. Örneğin sadece kırmızıları görmek için diğerlerini kapatın.
 
+Alt paneldeki her bulgunun altında şunlar yazar:
+
+- **Kısaca:** Bulgunun herkesin anlayacağı açıklaması.
+- **Kod yeri:** Kanıtın bulunduğu sınıf dosyası ve metot (örneğin `com/ornek/Mod.class -> onTick() metodu`). Sınıf bir mixin ise Minecraft'ın hangi sınıfını değiştirdiği de yazar.
+- **Kanıt satırları ve ↳ açıklamaları:** Koddaki her kanıt (çağrı, başvuru, mixin) ve altında bu kodun ne işe yaradığı.
+
+### Kodu incele (Java decompiler)
+
+Mod Tarama, Disk Taraması ve DLL / String Scanner sayfalarında alt panelin üstündeki **Kodu incele** düğmesi, seçili dosyayı JD-GUI / Recaf benzeri bir pencerede açar:
+
+- **Sol liste:** Dosyanın içindeki sınıflar, gömülü jar'lar ve DLL'ler önem sırasına göre gruplanır: önce **Kesin hile** (kırmızı), sonra **Yasaklı** (turuncu), **Şüpheli** (sarı), **Bilgi** (mavi). İşaretsiz öğeler en altta, "göster" ile açılır. Her öğenin altında onu işaretleten bulgunun adı ve kanıt sayısı görünür.
+- **Öğe kartı:** Seçili sınıfın ne olduğu (mod giriş noktası, Minecraft'ı değiştiren mixin, kodu DLL'e gizlenmiş native sınıf ...).
+- **Neden işaretlendi:** Bulgular, sade özetleri ve her kanıt; kanıtın hangi metotta olduğu ve o kodun ne işe yaradığı. Bir kanıta tıklayınca kod görünümü o satıra gider.
+- **Kod görünümü:** Sınıfın çözülmüş hali (sınıf bildirimi, `@Mixin` / `@Inject` annotation'ları, alanlar, metotlar ve bayt kodu; Minecraft'ın kod adları okunur adlarla). Kanıt satırları renkli boyanır ve yanında açıklaması yazar. **Önceki / Sonraki** işaretli satırlar arasında gezer, **Kodda ara** metin arar, sağ kenardaki şerit tüm işaretlerin haritasıdır.
+- **DLL / EXE dosyaları:** Bölümler, içe ve dışa aktarılan fonksiyonlar ve içindeki metinler gösterilir. Hile araçlarında sık görülen Windows fonksiyonları ve bilinen hile modül adları mavi "bilgi" rengiyle işaretlenir. Bunlar tek başına karar değildir.
+
+Not: Bu pencere tam bir Java kaynak kodu üretmez (JD-GUI gibi `if/for` yazmaz). Bayt kodunu okunur biçimde gösterir; hangi satırın neden işaretlendiğini görmek için bu yeterlidir.
+
 ---
 
 ## 9. Raporu kaydetmek

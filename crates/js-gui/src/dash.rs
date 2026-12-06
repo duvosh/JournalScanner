@@ -1,10 +1,9 @@
-use crate::api::{basename, fold};
 use crate::app::App;
 use crate::icons::{self, page_icon, Icon};
 use crate::model::{Page, PAGES};
 use crate::theme::{self, mix, sb, tag_color};
 use crate::widgets::{self, Kind};
-use egui::{pos2, vec2, Align, Color32, FontId, Layout, Rect, RichText, Sense, Stroke, Ui};
+use egui::{pos2, vec2, Align, FontId, Layout, Rect, RichText, Sense, Stroke, Ui};
 
 pub enum St {
     Idle,
@@ -34,21 +33,6 @@ pub fn short_path(p: &str) -> String {
         return p.to_string();
     }
     format!("…\\{}\\{}", parts[parts.len() - 2], parts[parts.len() - 1])
-}
-
-fn verdict_col(key: &str) -> Color32 {
-    let f = fold(key);
-    if f.contains("KESIN") {
-        theme::BAD
-    } else if f.contains("YASAKLI") {
-        theme::WARN
-    } else if f.contains("SUPHELI") {
-        theme::SUS
-    } else if f.contains("TEMIZ") {
-        theme::OK
-    } else {
-        theme::INFO
-    }
 }
 
 fn tag_label(t: char) -> &'static str {
@@ -364,7 +348,7 @@ impl App {
                             copy = widgets::button(ui, Some(Icon::Copy), "Metni kopyala", Kind::Small).clicked();
                             widgets::card(12).show(ui, |ui| {
                                 ui.allocate_ui(vec2(ui.available_width(), 360.0), |ui| {
-                                    crate::app::text_view(ui, &self.sum_lines, "sum_txt");
+                                    crate::detail::text_view(ui, &self.sum_lines, "sum_txt");
                                 });
                             });
                         });
@@ -382,164 +366,4 @@ impl App {
             }
         }
     }
-}
-
-struct Parsed {
-    head: Option<(String, String)>,
-    kv: Vec<(String, String)>,
-    bullets: Vec<(String, Vec<String>)>,
-    raw: Vec<String>,
-}
-
-fn kv_of(line: &str) -> Option<(String, String)> {
-    let ind = line.len() - line.trim_start().len();
-    let t = line.trim();
-    if ind >= 5 || t.starts_with(">>") || t.starts_with('-') || t.starts_with('[') {
-        return None;
-    }
-    let i = t.find(" : ")?;
-    let k = t[..i].trim();
-    if k.is_empty() || k.chars().count() > 20 || k.contains(':') {
-        return None;
-    }
-    Some((k.to_string(), t[i + 3..].trim().to_string()))
-}
-
-fn parse(lines: &[String]) -> Parsed {
-    let mut p = Parsed {
-        head: None,
-        kv: Vec::new(),
-        bullets: Vec::new(),
-        raw: Vec::new(),
-    };
-    for (i, l) in lines.iter().enumerate() {
-        let t = l.trim();
-        if t.is_empty() {
-            continue;
-        }
-        if i == 0 && t.starts_with('[') {
-            if let Some(e) = t.find(']') {
-                p.head = Some((t[1..e].to_string(), t[e + 1..].trim().to_string()));
-                continue;
-            }
-        }
-        let ind = l.len() - l.trim_start().len();
-        if let Some(rest) = t.strip_prefix(">>") {
-            p.bullets.push((rest.trim().to_string(), Vec::new()));
-        } else if let Some(kv) = kv_of(l) {
-            p.kv.push(kv);
-        } else if (ind >= 5 || t.starts_with('-')) && !p.bullets.is_empty() {
-            if let Some(b) = p.bullets.last_mut() {
-                b.1.push(t.to_string());
-            }
-        } else {
-            p.raw.push(l.replace('\t', "    "));
-        }
-    }
-    p
-}
-
-pub struct DetailAct {
-    pub open: bool,
-    pub copy: bool,
-}
-
-pub fn detail_view(ui: &mut Ui, lines: &[String], id: impl std::hash::Hash + Copy, can_open: bool) -> DetailAct {
-    let p = parse(lines);
-    let mut act = DetailAct {
-        open: false,
-        copy: false,
-    };
-    let structured = p.head.is_some() || !p.kv.is_empty() || !p.bullets.is_empty();
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        match &p.head {
-            Some((v, name)) => {
-                let c = verdict_col(v);
-                widgets::badge(ui, v, c, theme::SURFACE);
-                let n = if name.contains(['\\', '/']) {
-                    basename(name)
-                } else {
-                    name.clone()
-                };
-                ui.add(egui::Label::new(RichText::new(n).font(sb(15.0)).color(theme::TEXT)).truncate());
-            }
-            None => widgets::section_label(ui, "KANIT / AYRINTI"),
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if widgets::button(ui, Some(Icon::Copy), "Kopyala", Kind::Small)
-                .on_hover_text("Ayrıntı metnini panoya kopyala")
-                .clicked()
-            {
-                act.copy = true;
-            }
-            if can_open
-                && widgets::button(ui, Some(Icon::Folder), "Klasörü aç", Kind::Small)
-                    .on_hover_text("Dosyayı Gezgin'de göster")
-                    .clicked()
-            {
-                act.open = true;
-            }
-        });
-    });
-    ui.add_space(4.0);
-    if !structured {
-        crate::app::text_view(ui, lines, (id, "raw"));
-        return act;
-    }
-    let dot_col = p.head.as_ref().map_or(theme::INFO, |(v, _)| verdict_col(v));
-    egui::ScrollArea::vertical()
-        .id_salt((id, "card"))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
-            if !p.kv.is_empty() {
-                egui::Grid::new((id, "kv"))
-                    .num_columns(2)
-                    .spacing([16.0, 5.0])
-                    .min_row_height(22.0)
-                    .show(ui, |ui| {
-                        for (k, v) in &p.kv {
-                            ui.label(RichText::new(k).size(12.5).color(theme::FAINT));
-                            let mono = matches!(k.as_str(), "Yol" | "SHA-256" | "Konum");
-                            let t = if mono {
-                                RichText::new(v).monospace().size(12.0).color(theme::TEXT)
-                            } else {
-                                RichText::new(v).size(13.0).color(theme::TEXT)
-                            };
-                            ui.add(egui::Label::new(t).wrap());
-                            ui.end_row();
-                        }
-                    });
-            }
-            for (txt, subs) in &p.bullets {
-                ui.add_space(2.0);
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let (r, _) = ui.allocate_exact_size(vec2(8.0, 18.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 3.5, dot_col);
-                    ui.add(egui::Label::new(RichText::new(txt).size(13.5).color(theme::TEXT)).wrap());
-                });
-                for s in subs {
-                    ui.horizontal_top(|ui| {
-                        ui.add_space(20.0);
-                        ui.add(egui::Label::new(RichText::new(s).monospace().size(12.0).color(theme::MUTED)).wrap());
-                    });
-                }
-            }
-            if !p.raw.is_empty() {
-                ui.add_space(4.0);
-                egui::CollapsingHeader::new(RichText::new("Teknik ayrıntı").size(12.5).color(theme::SUB))
-                    .id_salt((id, "tech"))
-                    .show(ui, |ui| {
-                        for l in &p.raw {
-                            ui.add(
-                                egui::Label::new(RichText::new(l).monospace().size(12.0).color(theme::MUTED))
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                            );
-                        }
-                    });
-            }
-        });
-    act
 }

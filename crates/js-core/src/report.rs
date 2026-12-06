@@ -107,11 +107,15 @@ pub fn mod_lines(r: &ScanResult, indent: &str) -> StrList {
         l.push(format!("{ind}     Kısaca     : {}", crate::plain::finding_summary(f)));
         l.push(format!("{ind}     Ne yapıyor : {}", f.explain));
         for u in &f.units {
-            let mut head = format!("{ind}     Kod yeri   : {}", u.unit);
+            let (place, role) = crate::plain::unit_place(u, &r.mixins);
+            let mut head = format!("{ind}     Kod yeri   : {place}");
             if !u.via.is_empty() {
                 head += &format!("   (+ çağırdığı yardımcı sınıflar: {})", join(&u.via, ", "));
             }
             l.push(head);
+            if let Some(role) = role {
+                l.push(format!("{ind}     Bu sınıf   : {role}"));
+            }
             let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
             for g in &u.groups {
                 for h in g {
@@ -124,11 +128,15 @@ pub fn mod_lines(r: &ScanResult, indent: &str) -> StrList {
                         String::new()
                     };
                     let where_ = if !cls.is_empty() && cls != u.unit && !starts(&u.unit, &format!("{cls}.")) {
-                        format!("  @ {cls}")
+                        format!("  @ {}.class", replace_all(&cls, ".", "/"))
                     } else {
                         String::new()
                     };
                     l.push(format!("{ind}        - [{}] {}{}", kind_tr(&h.kind), h.detail, where_));
+                    let note = crate::plain::evidence_note(h);
+                    if !note.is_empty() {
+                        l.push(format!("{ind}            ↳ {note}"));
+                    }
                 }
             }
         }

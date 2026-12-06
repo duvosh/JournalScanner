@@ -1,11 +1,12 @@
 use crate::api::{self, goster, utail};
-use crate::dash::{detail_view, short_path, St};
+use crate::dash::{short_path, St};
+use crate::detail::{detail_view, text_view};
 use crate::icons::{self, page_icon, Icon};
 use crate::model::{ListDetail, Page, TRow, PAGES};
 use crate::scans::{Msg, Tx};
 use crate::theme::{self, mix, tag_color};
 use crate::widgets;
-use egui::{Align, Color32, FontId, Layout, RichText, Sense, Stroke, TextStyle, Vec2};
+use egui::{Align, FontId, Layout, RichText, Sense, Stroke, Vec2};
 use egui_extras::{Column, TableBuilder};
 use js_core::browser::BrowserScan;
 use js_core::client::ClientResult;
@@ -52,6 +53,8 @@ pub struct DiskUi {
 }
 
 pub struct App {
+    /// "Kodu incele" penceresi (açıksa).
+    pub insp: Option<crate::inspect_ui::InspectWin>,
     pub tx: Tx,
     pub rx: Receiver<Msg>,
     pub is_admin: bool,
@@ -197,6 +200,7 @@ impl App {
             disk: DiskResult::default(),
             has_disk: false,
             disk_live: Vec::new(),
+            insp: None,
             disk_seen: Default::default(),
             disk_ui: DiskUi::default(),
             disk_t0: None,
@@ -1212,6 +1216,9 @@ impl App {
         self.filter_row(ui, p);
         let avail = ui.available_height();
         let split = self.ld[p.idx()].split;
+        let can_inspect = self
+            .inspect_path(p, &self.ld[p.idx()].selected)
+            .is_some_and(|x| std::path::Path::new(x).is_file());
         let act = egui::TopBottomPanel::bottom(egui::Id::new(("detail", p)))
             .resizable(true)
             .show_separator_line(false)
@@ -1226,7 +1233,7 @@ impl App {
             }))
             .show_inside(ui, |ui| {
                 let can_open = self.ld[p.idx()].selected_path().contains(":\\");
-                detail_view(ui, &self.ld[p.idx()].detail, ("det", p), can_open)
+                detail_view(ui, &self.ld[p.idx()].detail, ("det", p), can_open, can_inspect)
             });
         let act = act.inner;
         if act.copy {
@@ -1239,6 +1246,12 @@ impl App {
         if act.open {
             let pth = self.ld[p.idx()].selected_path();
             self.open_folder(&pth);
+        }
+        if act.inspect {
+            let sel = self.ld[p.idx()].selected.clone();
+            if let Some((path, res)) = self.inspect_target(p, &sel) {
+                self.insp = Some(crate::inspect_ui::InspectWin::new(&path, res.as_ref()));
+            }
         }
         let acts = egui::CentralPanel::default()
             .frame(widgets::card(6))
@@ -1366,57 +1379,6 @@ pub fn fmt_dur(secs: f64) -> String {
     }
 }
 
-pub fn text_view(ui: &mut egui::Ui, lines: &[String], id: impl std::hash::Hash) {
-    let rh = ui.text_style_height(&TextStyle::Monospace) + 3.0;
-    egui::ScrollArea::both()
-        .id_salt(id)
-        .auto_shrink([false, false])
-        .show_rows(ui, rh, lines.len(), |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            for i in range {
-                let ln = &lines[i];
-                let (c, bold) = line_style(ln);
-                let shown = if ln.is_empty() {
-                    " ".to_string()
-                } else {
-                    ln.replace('\t', "    ")
-                };
-                let mut t = RichText::new(shown).monospace().color(c);
-                if bold {
-                    t = t.strong();
-                }
-                ui.add(egui::Label::new(t).wrap_mode(egui::TextWrapMode::Extend));
-            }
-        });
-}
-
-pub fn line_style(ln: &str) -> (Color32, bool) {
-    let f = api::fold(ln);
-    let s = f.trim_start_matches(' ');
-    let has = |x: &str| f.contains(x);
-    if s.starts_with("[KESIN HILE]") || has("GENEL KARAR : KESIN") || has("DISK KARARI : KESIN") {
-        (theme::BAD, false)
-    } else if s.starts_with("[YASAKLI ISLEV]") || has("GENEL KARAR : YASAKLI") {
-        (theme::WARN, false)
-    } else if s.starts_with("[SUPHELI]") || has("GENEL KARAR : SUPHELI") {
-        (theme::SUS, false)
-    } else if s.starts_with("[OK]")
-        || s.starts_with("[TEMIZ")
-        || has("GENEL KARAR : TEMIZ")
-        || has("DISK KARARI : TEMIZ")
-    {
-        (theme::OK, false)
-    } else if s.starts_with(">>") {
-        (theme::INFO, false)
-    } else if s.starts_with("[ ") || s.starts_with("===") {
-        (theme::INFO, true)
-    } else if s.starts_with("OLAY 50") {
-        (theme::WARN, false)
-    } else {
-        (theme::TEXT, false)
-    }
-}
-
 fn is_admin() -> bool {
     unsafe { windows::Win32::UI::Shell::IsUserAnAdmin().as_bool() }
 }
@@ -1505,6 +1467,12 @@ impl eframe::App for App {
             });
         if self.show_about {
             self.about_window(ctx);
+        }
+        if let Some(w) = &mut self.insp {
+            w.show(ctx);
+            if !w.open {
+                self.insp = None;
+            }
         }
         if self.confirm_clear {
             egui::Window::new("Hafızayı temizle")

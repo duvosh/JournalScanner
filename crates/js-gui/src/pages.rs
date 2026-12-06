@@ -136,6 +136,57 @@ impl App {
         ];
     }
 
+    /// Seçili satır "Kodu incele" ile açılabilecek bir dosyaysa yolu (her karede çağrılır; kopyalama yapmaz).
+    pub fn inspect_path(&self, p: Page, iid: &str) -> Option<&str> {
+        let path: &str = match p {
+            Page::Mod => &self.jar_results.get(*self.order.get(iid.parse::<usize>().ok()?)?)?.file,
+            Page::Disk => {
+                if let Some(n) = iid.strip_prefix('L') {
+                    &self.disk_live.get(n.parse::<usize>().ok()?)?.file
+                } else {
+                    &self
+                        .disk
+                        .results
+                        .get(iid.split('.').next()?.parse::<usize>().ok()?)?
+                        .file
+                }
+            }
+            Page::Dll | Page::Str => &self.dll.findings.iter().find(|f| f.id == iid)?.path,
+            _ => return None,
+        };
+        (!path.is_empty() && !path.contains(" !/ ")).then_some(path)
+    }
+
+    /// "Kodu incele" için seçili satırın dosyası ve (varsa) tarama sonucu.
+    /// Mod ve Disk sayfalarında tarama sonucu, DLL sayfasında bulgunun gerekçelerinden kurulan sonuç verilir.
+    pub fn inspect_target(&self, p: Page, iid: &str) -> Option<(String, Option<ScanResult>)> {
+        let real = |r: &ScanResult| -> Option<(String, Option<ScanResult>)> {
+            (!r.file.contains(" !/ ") && std::path::Path::new(&r.file).is_file())
+                .then(|| (r.file.clone(), Some(r.clone())))
+        };
+        match p {
+            Page::Mod => {
+                let i: usize = iid.parse().ok()?;
+                real(&self.jar_results[*self.order.get(i)?])
+            }
+            Page::Disk => {
+                if let Some(n) = iid.strip_prefix('L') {
+                    return self.disk_live.get(n.parse::<usize>().ok()?).and_then(real);
+                }
+                let i: usize = iid.split('.').next()?.parse().ok()?;
+                self.disk.results.get(i).and_then(|r| real(r.as_ref()))
+            }
+            Page::Dll | Page::Str => {
+                let f = self.dll.findings.iter().find(|f| f.id == iid)?;
+                if f.path.is_empty() || !std::path::Path::new(&f.path).is_file() {
+                    return None;
+                }
+                Some((f.path.clone(), Some(dll_as_result(f))))
+            }
+            _ => None,
+        }
+    }
+
     pub fn detail_lines(&self, p: Page, iid: &str) -> Option<Vec<String>> {
         match p {
             Page::Mod => {
@@ -1090,4 +1141,53 @@ pub fn short_label(label0: &str) -> String {
     }
     let last = parts[parts.len() - 1];
     format!("{}  ›  {}", first, rtail(&last.replace('\\', "/"), '/'))
+}
+
+/// DLL / bellek tarayıcısı bulgusunu inceleme penceresinin anlayacağı biçime çevirir: gerekçe ve ayrıntı
+/// satırları kanıt olur; DLL'in içindeki eşleşen metinler bu kanıtın rengiyle boyanır.
+fn dll_as_result(f: &js_core::dllscan::DllFinding) -> ScanResult {
+    use js_core::jar::{Finding, Row, Unit};
+    let (cat, rank) = match f.tag {
+        'k' => ("KESIN_HILE", 3),
+        'y' => ("YASAKLI_ISLEV", 2),
+        's' => ("SUPHELI", 1),
+        _ => ("BILGI", 0),
+    };
+    let rows: Vec<Row> = f
+        .detail
+        .iter()
+        .filter(|d| !d.trim().is_empty())
+        .take(60)
+        .map(|d| Row {
+            kind: "hint".to_string(),
+            cls: "-".to_string(),
+            detail: d.trim().to_string(),
+            concept: "-".to_string(),
+        })
+        .collect();
+    let unit = Unit {
+        unit: "jar".to_string(),
+        groups: vec![rows],
+        ..Default::default()
+    };
+    let finding = Finding {
+        key: "dll_scan".to_string(),
+        label: if f.reason.is_empty() {
+            f.name.clone()
+        } else {
+            f.reason.clone()
+        },
+        category: cat.to_string(),
+        explain: f.reason.clone(),
+        units: vec![unit],
+        ..Default::default()
+    };
+    ScanResult {
+        file: f.path.clone(),
+        name: basename(&f.path),
+        verdict: f.verdict.clone(),
+        rank,
+        findings: vec![finding],
+        ..Default::default()
+    }
 }
