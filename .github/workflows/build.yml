@@ -42,42 +42,16 @@ jobs:
           restore-keys: cargo-${{ runner.os }}-
 
       - name: Biçim
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo fmt --all --check 2>&1 | tee -a ci.log
+        run: cargo fmt --all --check
 
       - name: Testler
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test --workspace --locked 2>&1 | tee -a ci.log
+        run: cargo test --workspace --locked
 
       - name: Clippy
-        shell: bash
-        run: |
-          set -o pipefail
-          # GEÇİCİ TANI: önce uyarı modunda tüm crate'ler denetlenir (hepsi günlüğe düşsün)
-          cargo clippy --workspace --locked 2>&1 | tee -a ci.log || true
-          cargo clippy --workspace --locked -- -D warnings 2>&1 | tee -a ci.log
+        run: cargo clippy --workspace --locked -- -D warnings
 
       - name: Derle (release)
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo build --release --workspace --locked 2>&1 | tee -a ci.log
-
-      # GEÇİCİ TANI: hata olursa günlüğün sonu açıklamalı bir etikete yazılır (okunduktan sonra kaldırılacak)
-      - name: Hata günlüğü (geçici)
-        if: failure() && github.event_name != 'pull_request'
-        shell: bash
-        run: |
-          grep -E "^(error|warning)|FAILED|panicked|failures:|test result" -A14 ci.log | tail -c 30000 > tail.log || true
-          [ -s tail.log ] || tail -c 30000 ci.log > tail.log || echo "gunluk yok" > tail.log
-          git config user.name ci-tani
-          git config user.email ci-tani@users.noreply.github.com
-          git tag -a "ci-log-${GITHUB_RUN_NUMBER}" -F tail.log "$GITHUB_SHA"
-          git push origin "ci-log-${GITHUB_RUN_NUMBER}"
+        run: cargo build --release --workspace --locked
 
       - name: Sürüm
         id: v
