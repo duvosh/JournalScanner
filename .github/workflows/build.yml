@@ -57,6 +57,8 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
+          # GEÇİCİ TANI: önce uyarı modunda tüm crate'ler denetlenir (hepsi günlüğe düşsün)
+          cargo clippy --workspace --locked 2>&1 | tee -a ci.log || true
           cargo clippy --workspace --locked -- -D warnings 2>&1 | tee -a ci.log
 
       - name: Derle (release)

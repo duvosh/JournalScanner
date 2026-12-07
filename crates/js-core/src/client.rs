@@ -1942,12 +1942,12 @@ pub fn scan_active_clients(
         if !is_minecraft_cmdline(&p.argv) {
             continue;
         }
-        let mut ok = false;
-        for i in 1..p.argv.len().min(6) {
-            if p.argv[i] == "-cp" || p.argv[i] == "-classpath" || starts(&p.argv[i], "-Djava") {
-                ok = true;
-            }
-        }
+        let ok = p
+            .argv
+            .iter()
+            .take(6)
+            .skip(1)
+            .any(|a| a == "-cp" || a == "-classpath" || starts(a, "-Djava"));
         if ok {
             mc.push(ix);
         }
