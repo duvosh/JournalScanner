@@ -67,10 +67,7 @@ pub fn hit_is_ident(s: &[u8], st: usize, en: usize) -> bool {
     }
     let lsp = st > 0 && s[st - 1] == b' ';
     let rsp = en < n && s[en] == b' ';
-    if sp >= 2 && (lsp || rsp) {
-        return false;
-    }
-    true
+    !(sp >= 2 && (lsp || rsp))
 }
 
 pub fn hit_is_code_name(s: &[u8], st: usize, en: usize) -> bool {
