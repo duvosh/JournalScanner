@@ -1454,7 +1454,14 @@ pub static SIGNATURES: &[Signature] = &[
 ];
 
 pub static KNOWN_CLIENTS: &[(&str, &str)] = &[
-    ("net/wurstclient/", "Wurst Client"),
+    // Wurst: yalnız hile istemcisine özgü paketler (Wurst-Imperium/Wurst7 ve ForgeWurst kaynağından).
+    // "net/wurstclient/" tamamı DEĞİL: aynı ekibin meşru modları da bu ad alanını kullanır
+    // (WI Zoom v1.0-1.6: net/wurstclient/zoom/, Mo Glass v1.0-1.10: net/wurstclient/glass/).
+    ("net/wurstclient/hacks/", "Wurst Client"),
+    ("net/wurstclient/hack/", "Wurst Client"),
+    ("net/wurstclient/clickgui/", "Wurst Client"),
+    ("net/wurstclient/WurstClient", "Wurst Client"),
+    ("net/wurstclient/forge/", "Wurst Client"),
     ("meteordevelopment/meteorclient/", "Meteor Client"),
     ("net/ccbluex/liquidbounce/", "LiquidBounce"),
     ("baritone/", "Baritone (otomatik bot/pathfinding)"),
@@ -2001,7 +2008,8 @@ pub static KNOWN_CLIENTS: &[(&str, &str)] = &[
 pub static KNOWN_CLIENT_APIS: &[(&str, &str)] = &[
     ("meteordevelopment/meteorclient/", "Meteor Client eklentisi (addon)"),
     ("org/rusherhack/client/api/", "RusherHack eklentisi (plugin)"),
-    ("net/wurstclient/", "Wurst eklentisi"),
+    ("net/wurstclient/hack/", "Wurst eklentisi"),
+    ("net/wurstclient/WurstClient", "Wurst eklentisi"),
     ("net/ccbluex/liquidbounce/", "LiquidBounce eklentisi"),
     ("thunder/hack/", "ThunderHack eklentisi"),
 ];

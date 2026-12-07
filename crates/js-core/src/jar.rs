@@ -5858,3 +5858,97 @@ mod tests {
         assert_eq!(r.findings[0].category, "YASAKLI_ISLEV");
     }
 }
+
+#[cfg(test)]
+mod namespace_tests {
+    use super::*;
+    use crate::zipr::ZipWriter;
+
+    /// En küçük geçerli sınıf dosyası: `name` sınıfı, java/lang/Object'ten türer, gövdesiz.
+    fn class_file(name: &str) -> Vec<u8> {
+        let utf = |s: &str| {
+            let mut v = vec![1u8];
+            v.extend((s.len() as u16).to_be_bytes());
+            v.extend(s.as_bytes());
+            v
+        };
+        let mut b = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 61, 0, 5];
+        b.extend(utf(name)); // 1
+        b.extend([7, 0, 1]); // 2 Class
+        b.extend(utf("java/lang/Object")); // 3
+        b.extend([7, 0, 3]); // 4 Class
+        b.extend([0, 0x21, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
+        b
+    }
+
+    fn jar(classes: &[&str], mod_json: &str) -> Vec<u8> {
+        let mut w = ZipWriter::new();
+        w.add("fabric.mod.json", mod_json.as_bytes());
+        for c in classes {
+            w.add(&format!("{c}.class"), &class_file(c));
+        }
+        w.finish()
+    }
+
+    fn scan(name: &str, data: &[u8]) -> ScanResult {
+        scan_jar_bytes(name, data, 0, name, false, None)
+    }
+
+    #[test]
+    fn wurst_imperium_legit_mods_are_not_wurst_client() {
+        // WI Zoom v1.6 (MC 1.20.1) ve Mo Glass v1.10: aynı ekibin meşru modları, net/wurstclient ad alanında
+        let zoom = jar(
+            &[
+                "net/wurstclient/zoom/WiZoom",
+                "net/wurstclient/zoom/WiZoomInitializer",
+                "net/wurstclient/zoom/mixin/GameRendererMixin",
+                "net/wurstclient/zoom/mixin/MouseMixin",
+                "net/wurstclient/zoom/mixin/PlayerInventoryMixin",
+                "net/wurstclient/zoom/test/WiModsTestHelper",
+                "net/wurstclient/zoom/test/WiZoomTestClient",
+            ],
+            r#"{"schemaVersion":1,"id":"wi_zoom","name":"WI Zoom","description":"The zoom from the Wurst Client as a standalone mod."}"#,
+        );
+        let r = scan("WI-Zoom-1.6-MC1.20.1.jar", &zoom);
+        assert!(
+            !r.findings
+                .iter()
+                .any(|f| f.key == "known_client" || f.key == "client_addon"),
+            "{:?}",
+            r.findings.iter().map(|f| &f.label).collect::<Vec<_>>()
+        );
+        let glass = jar(
+            &[
+                "net/wurstclient/glass/MoGlass",
+                "net/wurstclient/glass/StainedGlassSlabBlock",
+            ],
+            r#"{"schemaVersion":1,"id":"mo_glass","name":"Mo Glass"}"#,
+        );
+        let r = scan("Mo-Glass-1.10.jar", &glass);
+        assert!(!r.findings.iter().any(|f| f.key == "known_client"));
+    }
+
+    #[test]
+    fn real_wurst_client_is_still_detected() {
+        // Wurst7 ve ForgeWurst'ün gerçek sınıf yolları
+        for classes in [
+            &[
+                "net/wurstclient/WurstClient",
+                "net/wurstclient/hacks/KillauraHack",
+                "net/wurstclient/hack/Hack",
+            ][..],
+            &["net/wurstclient/hacks/FlightHack"][..],
+            &[
+                "net/wurstclient/forge/ForgeWurst",
+                "net/wurstclient/forge/hacks/KillauraHack",
+            ][..],
+        ] {
+            let r = scan("x.jar", &jar(classes, r#"{"schemaVersion":1,"id":"x"}"#));
+            let f = r.findings.iter().find(|f| f.key == "known_client");
+            assert!(
+                f.is_some_and(|f| f.category == "KESIN_HILE" && f.label.contains("Wurst")),
+                "{classes:?}"
+            );
+        }
+    }
+}
