@@ -15,6 +15,7 @@ pub mod inspect;
 pub mod jar;
 pub mod journal;
 pub mod json;
+pub mod jvm;
 pub mod learn;
 pub mod locations;
 pub mod logs;

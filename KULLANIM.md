@@ -130,11 +130,22 @@ Alt paneldeki her bulgunun altında şunlar yazar:
 
 Mod Tarama, Disk Taraması ve DLL / String Scanner sayfalarında alt panelin üstündeki **Kodu incele** düğmesi, seçili dosyayı JD-GUI / Recaf benzeri bir pencerede açar:
 
-- **Sol liste:** Dosyanın içindeki sınıflar, gömülü jar'lar ve DLL'ler önem sırasına göre gruplanır: önce **Kesin hile** (kırmızı), sonra **Yasaklı** (turuncu), **Şüpheli** (sarı), **Bilgi** (mavi). İşaretsiz öğeler en altta, "göster" ile açılır. Her öğenin altında onu işaretleten bulgunun adı ve kanıt sayısı görünür.
+- **Sol liste, iki görünüm:**
+  - **Önem sırası:** Dosyanın içindeki tüm sınıflar, gömülü jar'lar, DLL'ler ve dosyalar önem sırasına göre gruplanır: önce **Kesin hile** (kırmızı), sonra **Yasaklı** (turuncu), **Şüpheli** (sarı), **Bilgi** (mavi), en altta işaretsizler. Her öğenin altında onu işaretleten bulgunun adı yazar.
+  - **Klasör ağacı:** JD-GUI gibi paket / klasör yapısı. Gömülü jar'lar klasör gibi açılır. İşaretli öğelere giden klasörler kendiliğinden açık gelir; klasörün yanındaki sayı "işaretli / toplam" öğedir. Simgeler: `C` sınıf, `J` jar, `D` DLL/EXE, `{}` JSON.
 - **Öğe kartı:** Seçili sınıfın ne olduğu (mod giriş noktası, Minecraft'ı değiştiren mixin, kodu DLL'e gizlenmiş native sınıf ...).
 - **Neden işaretlendi:** Bulgular, sade özetleri ve her kanıt; kanıtın hangi metotta olduğu ve o kodun ne işe yaradığı. Bir kanıta tıklayınca kod görünümü o satıra gider.
 - **Kod görünümü:** Sınıfın çözülmüş hali (sınıf bildirimi, `@Mixin` / `@Inject` annotation'ları, alanlar, metotlar ve bayt kodu; Minecraft'ın kod adları okunur adlarla). Kanıt satırları renkli boyanır ve yanında açıklaması yazar. **Önceki / Sonraki** işaretli satırlar arasında gezer, **Kodda ara** metin arar, sağ kenardaki şerit tüm işaretlerin haritasıdır.
-- **DLL / EXE dosyaları:** Bölümler, içe ve dışa aktarılan fonksiyonlar ve içindeki metinler gösterilir. Hile araçlarında sık görülen Windows fonksiyonları ve bilinen hile modül adları mavi "bilgi" rengiyle işaretlenir. Bunlar tek başına karar değildir.
+- **Renklendirme:** Kod sözdizimine göre boyanır: çağrılar mavi, alanlar turkuaz, metinler yeşil, sayılar turuncu, dallanma ve anahtar kelimeler mor. Kanıt satırlarının arka planı kanıtın önem rengindedir.
+- **Karartılmış (obfuscated) kod çözülür:** Hile modları metinlerini şifreleyip çalışırken açar (`gj.decode("x9#…", 1234)` gibi). İnceleme penceresi bu çözücü kodu **güvenli bir sanal makinede** çalıştırır ve gerçek metni satırın yanına sarı renkle `→ "KillAura"` biçiminde yazar. Static alanlara atanan şifreli metinler de, alanın okunduğu her satırda gösterilir. **Yalnız çözülen metinler** kutusu yalnızca bu satırları listeler.
+  - Sanal makine yalnızca jar'ın kendi bayt kodunu yorumlar. Dosya, ağ, işlem başlatma, yansıma (reflection) yoktur. Hile dosyası hiçbir zaman gerçekten çalıştırılmaz.
+  - Adım, bellek, derinlik ve sınıf sayısı sınırlıdır: sonsuz döngü veya bellek şişirme pencereyi kilitleyemez.
+  - Emin olunamayan sonuç gösterilmez: hesap yarıda kalan bir sınıfın değerine dayanan veya okunamayan (ikili) çıktı elenir. Yani gösterilen metin, oyunun çalışırken göreceği metnin aynısıdır.
+  - Çözülen metinler yalnızca incelemeyi kolaylaştırır; tarama kararını değiştirmez.
+- **Okunamayan adlar:** Görünmez, yön değiştiren veya aşırı uzun sınıf/metot adları `obf_…` takma adıyla gösterilir.
+- **JSON ve diğer dosyalar:** JSON dosyaları girintili ve renkli gösterilir. Dosyanın ne olduğu içeriğine bakılarak yazılır: `fabric.mod.json` (mod tanımı), mixin yapılandırması, `pack.mcmeta`, `MANIFEST.MF` (jar bildirimi; `Premain-Class` / `Agent-Class` gibi Java ajanı anahtarları mavi işaretlenir), access widener, Forge `mods.toml`. İkili dosyalar onaltılık (hex) gösterilir.
+- **DLL / EXE dosyaları:** Bölümler, DLL'lere göre gruplanmış içe aktarılan fonksiyonlar, dışa aktarılan fonksiyonlar ve içindeki metinler gösterilir. Hile araçlarında sık görülen Windows fonksiyonları ve bilinen hile modül adları mavi "bilgi" rengiyle işaretlenir. Bunlar tek başına karar değildir.
+- **DLL içine gömülü içerik:** DLL / EXE'nin içine saklanmış jar arşivleri, düz Java sınıfları ve başka Windows programları dosya yapısından (imza ve uzunluk bilgisi) bulunur. Her biri soldaki listede ayrı öğe olarak açılır: gömülü jar'ın tüm sınıfları ve dosyaları, gömülü sınıfların kodu (gerekirse şifreli metinleri çözülmüş olarak). Öğe kartında dosyanın içindeki konumu (`0x30e3e0` gibi) yazar. Jar içindeki DLL'ler de aynı şekilde açılır.
 
 Not: Bu pencere tam bir Java kaynak kodu üretmez (JD-GUI gibi `if/for` yazmaz). Bayt kodunu okunur biçimde gösterir; hangi satırın neden işaretlendiğini görmek için bu yeterlidir.
 

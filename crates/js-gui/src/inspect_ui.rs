@@ -9,10 +9,12 @@ use crate::api::basename;
 use crate::icons::Icon;
 use crate::theme::{self, mix, sb};
 use crate::widgets::{self, Kind};
+use egui::text::{LayoutJob, TextFormat};
 use egui::{pos2, vec2, Align, Color32, FontId, Layout, Rect, RichText, Sense, Stroke, Ui};
 use js_core::disasm::LKind;
 use js_core::inspect::{sev_name, EKind, Inspect, Mark, View};
 use js_core::jar::ScanResult;
+use std::collections::{BTreeMap, HashSet};
 
 pub fn sev_color(s: i8) -> Color32 {
     match s {
@@ -37,6 +39,87 @@ enum Row {
     Item(usize),
 }
 
+/// Klasör ağacı düğümü (JD-GUI gibi). Arşivler ("x.jar!/") klasör gibi açılır.
+#[derive(Default)]
+struct Dir {
+    dirs: BTreeMap<String, Dir>,
+    files: Vec<(String, usize)>,
+    /// Altındaki en yüksek kanıt önemi.
+    sev: i8,
+    /// Altındaki işaretli öğe sayısı.
+    marked: usize,
+    /// Altındaki öğe sayısı.
+    count: usize,
+    /// Bu klasör aynı zamanda bir öğe ise (gömülü jar / DLL) o öğenin sırası.
+    entry: Option<usize>,
+}
+
+impl Dir {
+    fn build(ins: &Inspect) -> Dir {
+        let mut root = Dir {
+            sev: -1,
+            ..Default::default()
+        };
+        for (i, e) in ins.entries.iter().enumerate() {
+            let norm = e.path.replace("!/", "/");
+            let parts: Vec<&str> = norm.split('/').filter(|p| !p.is_empty()).collect();
+            if parts.is_empty() {
+                continue;
+            }
+            let mut cur = &mut root;
+            for p in &parts[..parts.len() - 1] {
+                cur.count += 1;
+                cur.sev = cur.sev.max(e.sev);
+                cur.marked += (e.sev >= 0) as usize;
+                cur = cur.dirs.entry((*p).to_string()).or_insert_with(|| Dir {
+                    sev: -1,
+                    ..Default::default()
+                });
+            }
+            cur.count += 1;
+            cur.sev = cur.sev.max(e.sev);
+            cur.marked += (e.sev >= 0) as usize;
+            cur.files.push((parts[parts.len() - 1].to_string(), i));
+        }
+        // arşiv öğesi ile aynı adlı klasör birleşir: klasör satırı o öğeyi de açar
+        fn merge(d: &mut Dir) {
+            let names: Vec<String> = d.dirs.keys().cloned().collect();
+            for n in names {
+                if let Some(pos) = d.files.iter().position(|(f, _)| *f == n) {
+                    let (_, idx) = d.files.remove(pos);
+                    if let Some(sub) = d.dirs.get_mut(&n) {
+                        sub.entry = Some(idx);
+                    }
+                }
+            }
+            d.files.sort_by_key(|a| a.0.to_lowercase());
+            for sub in d.dirs.values_mut() {
+                merge(sub);
+            }
+        }
+        merge(&mut root);
+        root
+    }
+}
+
+enum TRow {
+    Dir {
+        key: String,
+        name: String,
+        depth: usize,
+        open: bool,
+        sev: i8,
+        marked: usize,
+        count: usize,
+        entry: Option<usize>,
+    },
+    File {
+        name: String,
+        depth: usize,
+        idx: usize,
+    },
+}
+
 pub struct InspectWin {
     pub open: bool,
     ins: Inspect,
@@ -55,12 +138,21 @@ pub struct InspectWin {
     /// Arka arkaya kaç karedir yerleşim kararlı (pencerenin ilk boyut geçişinde ölçüler geçersizdir).
     stable_frames: u8,
     last_h: f32,
+    /// 0 = önem sırası, 1 = klasör ağacı
+    mode: usize,
+    root: Dir,
+    expanded: HashSet<String>,
+    /// Klasör ağacı seçili öğeye kaydırılsın mı.
+    tree_scroll: bool,
+    only_decoded: bool,
 }
 
 impl InspectWin {
     pub fn new(path: &str, res: Option<&ScanResult>) -> Self {
         let ins = Inspect::open(path, res);
         let view = ins.view(0);
+        let root = Dir::build(&ins);
+        let any_marked = ins.entries.iter().any(|e| e.sev >= 0);
         let mut w = InspectWin {
             open: true,
             ins,
@@ -77,7 +169,14 @@ impl InspectWin {
             scroll_tries: 0,
             stable_frames: 0,
             last_h: 0.0,
+            mode: if any_marked { 0 } else { 1 },
+            root,
+            expanded: HashSet::new(),
+            tree_scroll: true,
+            only_decoded: false,
         };
+        w.show_clean = true;
+        w.auto_expand();
         w.jump_first_mark();
         w
     }
@@ -92,6 +191,18 @@ impl InspectWin {
             }
             None => false,
         }
+    }
+
+    /// Sol paneli önem sırası (0) / klasör ağacı (1) yapar (önizleme / test kancası).
+    #[allow(dead_code)]
+    pub fn set_mode(&mut self, m: usize) {
+        self.mode = m.min(1);
+    }
+
+    /// Yalnız çözülen metin satırlarını gösterir (önizleme / test kancası).
+    #[allow(dead_code)]
+    pub fn set_only_decoded(&mut self, on: bool) {
+        self.only_decoded = on;
     }
 
     /// Bir kanıtı seçip koddaki satırına gider (önizleme / test kancası).
@@ -112,12 +223,85 @@ impl InspectWin {
         self.find_code();
     }
 
+    /// Klasör ağacında işaretli öğelere giden klasörler açılır; az öğeli dosyada hepsi açılır.
+    fn auto_expand(&mut self) {
+        let all = self.ins.entries.len() <= 150;
+        fn walk(d: &Dir, key: &str, all: bool, depth: usize, out: &mut HashSet<String>) {
+            for (n, sub) in &d.dirs {
+                let k = format!("{key}/{n}");
+                if all || sub.marked > 0 || (depth == 0 && d.dirs.len() == 1) {
+                    out.insert(k.clone());
+                    walk(sub, &k, all, depth + 1, out);
+                }
+            }
+        }
+        walk(&self.root, "", all, 0, &mut self.expanded);
+        let sel_path = self
+            .ins
+            .entries
+            .get(self.sel)
+            .map(|e| e.path.clone())
+            .unwrap_or_default();
+        self.reveal(&sel_path);
+    }
+
+    /// Bir öğenin klasörlerini açar.
+    fn reveal(&mut self, path: &str) {
+        let norm = path.replace("!/", "/");
+        let parts: Vec<&str> = norm.split('/').filter(|p| !p.is_empty()).collect();
+        let mut k = String::new();
+        for p in parts.iter().take(parts.len().saturating_sub(1)) {
+            k = format!("{k}/{p}");
+            self.expanded.insert(k.clone());
+        }
+    }
+
+    fn tree_rows(&self) -> Vec<TRow> {
+        fn walk(d: &Dir, key: &str, depth: usize, exp: &HashSet<String>, out: &mut Vec<TRow>) {
+            // önce klasörler (işaretliler önde), sonra dosyalar
+            let mut dirs: Vec<(&String, &Dir)> = d.dirs.iter().collect();
+            dirs.sort_by(|a, b| b.1.sev.cmp(&a.1.sev).then(a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+            for (n, sub) in dirs {
+                let k = format!("{key}/{n}");
+                let open = exp.contains(&k);
+                out.push(TRow::Dir {
+                    key: k.clone(),
+                    name: n.clone(),
+                    depth,
+                    open,
+                    sev: sub.sev,
+                    marked: sub.marked,
+                    count: sub.count,
+                    entry: sub.entry,
+                });
+                if open && out.len() < 200_000 {
+                    walk(sub, &k, depth + 1, exp, out);
+                }
+            }
+            for (n, i) in &d.files {
+                out.push(TRow::File {
+                    name: n.clone(),
+                    depth,
+                    idx: *i,
+                });
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.root, "", 0, &self.expanded, &mut out);
+        out
+    }
+
     fn select(&mut self, i: usize) {
         if i == self.sel {
             return;
         }
         self.sel = i;
         self.view = self.ins.view(i);
+        if let Some(p) = self.ins.entries.get(i).map(|e| e.path.clone()) {
+            self.reveal(&p);
+        }
+        self.tree_scroll = true;
+        self.only_decoded = false;
         self.sel_reason = None;
         self.focus_line = None;
         self.scroll_to = Some(0);
@@ -233,14 +417,6 @@ impl InspectWin {
                 (sev_color(rk), sev_name(rk).to_string())
             };
             widgets::badge(ui, &vt, vc, theme::SURFACE);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(basename(&self.ins.file))
-                        .font(sb(15.0))
-                        .color(theme::TEXT),
-                )
-                .truncate(),
-            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 legend(ui);
                 ui.add_space(10.0);
@@ -256,6 +432,17 @@ impl InspectWin {
                         .size(12.0)
                         .color(theme::FAINT),
                 );
+                // dosya adı kalan genişliğe sığdırılır (sağdaki rozetlerle çakışmaz)
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(basename(&self.ins.file))
+                                .font(sb(15.0))
+                                .color(theme::TEXT),
+                        )
+                        .truncate(),
+                    );
+                });
             });
         });
         if !self.ins.file_marks.is_empty() {
@@ -302,6 +489,10 @@ impl InspectWin {
 
     fn tree(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
+            widgets::segmented(ui, &mut self.mode, &["Önem sırası", "Klasör ağacı"]);
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.query)
                     .hint_text("Sınıf / dosya ara...")
@@ -309,6 +500,10 @@ impl InspectWin {
             );
         });
         ui.add_space(4.0);
+        if self.mode == 1 && self.query.is_empty() {
+            self.folder_tree(ui);
+            return;
+        }
         let rows = self.rows();
         let rh = 38.0;
         let mut clicked: Option<usize> = None;
@@ -433,6 +628,176 @@ impl InspectWin {
         }
     }
 
+    fn folder_tree(&mut self, ui: &mut Ui) {
+        let rows = self.tree_rows();
+        let rh = 24.0;
+        let mut clicked: Option<usize> = None;
+        let mut toggle: Option<String> = None;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let mut sa = egui::ScrollArea::both()
+            .id_salt("insp_folders")
+            .auto_shrink([false, false]);
+        if self.tree_scroll && self.stable_frames >= 2 {
+            let at = rows.iter().position(|r| match r {
+                TRow::File { idx, .. } => *idx == self.sel,
+                TRow::Dir { entry, .. } => *entry == Some(self.sel),
+            });
+            if let Some(at) = at {
+                let h = ui.available_height();
+                sa = sa.vertical_scroll_offset((at as f32 * rh + rh / 2.0 - h / 2.0).max(0.0));
+            }
+            self.tree_scroll = false;
+        }
+        sa.show_rows(ui, rh, rows.len(), |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let w = ui.available_width();
+            for r in &rows[range] {
+                let (rect, resp) = ui.allocate_exact_size(vec2(w, rh), Sense::click());
+                let (depth, sel) = match r {
+                    TRow::Dir { depth, entry, .. } => (*depth, entry.is_some_and(|e| e == self.sel)),
+                    TRow::File { depth, idx, .. } => (*depth, *idx == self.sel),
+                };
+                let p = ui.painter();
+                let bg = if sel {
+                    theme::SELECT
+                } else if resp.hovered() {
+                    theme::HOVER_ROW
+                } else {
+                    Color32::TRANSPARENT
+                };
+                p.rect_filled(rect, 4.0, bg);
+                let x = rect.left() + 4.0 + depth as f32 * 14.0;
+                let cy = rect.center().y;
+                match r {
+                    TRow::Dir {
+                        key,
+                        name,
+                        open,
+                        sev,
+                        marked,
+                        count,
+                        entry,
+                        ..
+                    } => {
+                        let c = sev_color(*sev);
+                        p.text(
+                            pos2(x, cy),
+                            egui::Align2::LEFT_CENTER,
+                            if *open { "▾" } else { "▸" },
+                            FontId::proportional(12.0),
+                            theme::MUTED,
+                        );
+                        let arch = entry.is_some();
+                        let icon_c = if arch {
+                            Color32::from_rgb(0xe8, 0xc0, 0x7a)
+                        } else {
+                            Color32::from_rgb(0x8a, 0x9b, 0xb8)
+                        };
+                        p.rect_filled(
+                            Rect::from_center_size(pos2(x + 20.0, cy), vec2(12.0, 9.0)),
+                            2.0,
+                            mix(theme::SURFACE, icon_c, 0.55),
+                        );
+                        let used = widgets::text_at(
+                            ui,
+                            x + 31.0,
+                            cy,
+                            (rect.right() - x - 80.0).max(40.0),
+                            name,
+                            FontId::proportional(12.5),
+                            if *sev >= 0 {
+                                mix(c, theme::TEXT, 0.35)
+                            } else {
+                                theme::SUB
+                            },
+                        );
+                        let t = if *marked > 0 {
+                            format!("{marked}/{count}")
+                        } else {
+                            count.to_string()
+                        };
+                        let p = ui.painter();
+                        p.text(
+                            pos2(x + 31.0 + used + 8.0, cy),
+                            egui::Align2::LEFT_CENTER,
+                            t,
+                            FontId::proportional(10.5),
+                            if *marked > 0 { c } else { theme::FAINT },
+                        );
+                        if resp.clicked() {
+                            toggle = Some(key.clone());
+                            if let Some(e) = entry {
+                                clicked = Some(*e);
+                            }
+                        }
+                    }
+                    TRow::File { name, idx, .. } => {
+                        let e = &self.ins.entries[*idx];
+                        let c = sev_color(e.sev);
+                        let (tag, tc) = match e.kind {
+                            EKind::Class => ("C", Color32::from_rgb(0x7a, 0xa3, 0xff)),
+                            EKind::Archive => ("J", Color32::from_rgb(0xe8, 0xc0, 0x7a)),
+                            EKind::Native => ("D", Color32::from_rgb(0xff, 0x8a, 0x3d)),
+                            EKind::Resource => {
+                                let l = name.to_lowercase();
+                                if l.ends_with(".json") || l.ends_with(".mcmeta") {
+                                    ("{}", Color32::from_rgb(0xa5, 0xd6, 0xa7))
+                                } else {
+                                    ("·", theme::FAINT)
+                                }
+                            }
+                        };
+                        let ir = Rect::from_center_size(pos2(x + 20.0, cy), vec2(16.0, 14.0));
+                        p.rect_filled(ir, 3.0, mix(theme::SURFACE, tc, 0.22));
+                        p.text(
+                            ir.center(),
+                            egui::Align2::CENTER_CENTER,
+                            tag,
+                            FontId::monospace(9.5),
+                            tc,
+                        );
+                        if e.sev >= 0 {
+                            p.rect_filled(
+                                Rect::from_min_size(pos2(rect.left(), rect.top() + 4.0), vec2(3.0, rh - 8.0)),
+                                1.5,
+                                c,
+                            );
+                        }
+                        widgets::text_at(
+                            ui,
+                            x + 31.0,
+                            cy,
+                            (rect.right() - x - 40.0).max(40.0),
+                            name,
+                            FontId::proportional(12.5),
+                            if e.sev >= 0 {
+                                mix(c, theme::TEXT, 0.35)
+                            } else {
+                                theme::TEXT
+                            },
+                        );
+                        if resp.clicked() {
+                            clicked = Some(*idx);
+                        }
+                    }
+                }
+            }
+        });
+        if clicked.is_some() {
+            // ağaçtan yapılan seçimde ağaç yerinde kalır
+            self.tree_scroll = false;
+        }
+        if let Some(k) = toggle {
+            if !self.expanded.remove(&k) {
+                self.expanded.insert(k);
+            }
+        }
+        if let Some(i) = clicked {
+            self.select(i);
+            self.tree_scroll = false;
+        }
+    }
+
     fn right(&mut self, ui: &mut Ui) {
         let e = match self.ins.entries.get(self.sel) {
             Some(e) => e.clone(),
@@ -452,13 +817,19 @@ impl InspectWin {
                 };
                 widgets::badge(ui, t, bc, theme::SURFACE);
                 ui.add(egui::Label::new(RichText::new(&e.path).monospace().size(12.5).color(theme::TEXT)).truncate());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    for (k, v) in self.view.facts.iter().rev() {
-                        ui.label(RichText::new(v).size(11.5).color(theme::SUB));
+            });
+            if !self.view.facts.is_empty() {
+                // bilgiler alt satırda, sığmazsa kendiliğinden alta kayar (kartı taşırmaz)
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (k, v) in &self.view.facts {
                         ui.label(RichText::new(format!("{k}:")).size(11.5).color(theme::FAINT));
+                        let c = if k.starts_with("Çözülen") { C_DEC } else { theme::SUB };
+                        ui.label(RichText::new(v).size(11.5).color(c));
+                        ui.add_space(10.0);
                     }
                 });
-            });
+            }
             if !self.view.role.is_empty() {
                 ui.add(egui::Label::new(RichText::new(&self.view.role).size(12.5).color(theme::SUB)).wrap());
             }
@@ -510,6 +881,14 @@ impl InspectWin {
                 &mut self.only_marked,
                 RichText::new("Yalnız işaretli satırlar").size(12.0),
             );
+            if self.view.decoded > 0 {
+                ui.checkbox(
+                    &mut self.only_decoded,
+                    RichText::new(format!("Yalnız çözülen metinler ({})", self.view.decoded))
+                        .size(12.0)
+                        .color(C_DEC),
+                );
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if widgets::button(ui, Some(Icon::Search), "Bul", Kind::Small).clicked() {
                     self.find_code();
@@ -517,7 +896,7 @@ impl InspectWin {
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.code_query)
                         .hint_text("Kodda ara...")
-                        .desired_width(170.0),
+                        .desired_width((ui.available_width() - 8.0).clamp(90.0, 170.0)),
                 );
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     self.find_code();
@@ -632,7 +1011,14 @@ impl InspectWin {
     }
 
     fn code(&mut self, ui: &mut Ui) {
-        let shown: Vec<usize> = if self.only_marked {
+        let shown: Vec<usize> = if self.only_decoded {
+            self.view
+                .lines
+                .iter()
+                .filter(|l| l.text.contains("   \u{2192} ") || matches!(l.kind, LKind::Method))
+                .map(|l| l.no)
+                .collect()
+        } else if self.only_marked {
             self.view
                 .lines
                 .iter()
@@ -678,6 +1064,7 @@ impl InspectWin {
         }
         let focus = self.focus_line;
         let sel_reason = self.sel_reason;
+        let lang = self.view.lang;
         let digits = self.view.lines.len().to_string().len().max(3);
         let gutter = 10.0 + digits as f32 * 8.0;
         let mut clicked_line: Option<usize> = None;
@@ -687,9 +1074,7 @@ impl InspectWin {
                 let l = &self.view.lines[no];
                 let txt = if l.text.is_empty() { " " } else { l.text.as_str() };
                 let tcol = text_color(l.kind, l.sev);
-                let g = ui
-                    .painter()
-                    .layout_no_wrap(txt.to_string(), FontId::monospace(12.5), tcol);
+                let g = ui.painter().layout_job(highlight(txt, l.kind, lang));
                 // satır seçili kanıta aitse not o kanıtı anlatır, değilse satırın en önemli kanıtını
                 let sel_m = sel_reason
                     .filter(|r| l.marks.contains(r))
@@ -813,4 +1198,309 @@ fn legend(ui: &mut Ui) {
         ui.painter().rect_filled(r, 2.0, sev_color(s));
     }
     ui.label(RichText::new("Renkler:").size(11.5).color(theme::FAINT));
+}
+
+// ---------------------------------------------------------------- sözdizimi renklendirme
+
+const C_KW: Color32 = Color32::from_rgb(0xc7, 0x92, 0xea);
+const C_STR: Color32 = Color32::from_rgb(0xa5, 0xd6, 0xa7);
+const C_NUM: Color32 = Color32::from_rgb(0xf7, 0xa7, 0x6c);
+const C_TYPE: Color32 = Color32::from_rgb(0xe8, 0xc0, 0x7a);
+const C_FIELD: Color32 = Color32::from_rgb(0x9c, 0xdc, 0xc8);
+const C_CALL: Color32 = Color32::from_rgb(0x82, 0xaa, 0xff);
+const C_DEC: Color32 = Color32::from_rgb(0xff, 0xd8, 0x66);
+const C_KEY: Color32 = Color32::from_rgb(0x89, 0xdd, 0xff);
+
+const KEYWORDS: &[&str] = &[
+    "public",
+    "private",
+    "protected",
+    "static",
+    "final",
+    "abstract",
+    "native",
+    "synchronized",
+    "transient",
+    "volatile",
+    "class",
+    "interface",
+    "enum",
+    "record",
+    "extends",
+    "implements",
+    "package",
+    "import",
+    "void",
+    "int",
+    "long",
+    "short",
+    "byte",
+    "char",
+    "boolean",
+    "float",
+    "double",
+    "true",
+    "false",
+    "null",
+    "new",
+    "return",
+    "this",
+    "super",
+    "strictfp",
+    "default",
+    "throws",
+];
+
+fn put(job: &mut LayoutJob, s: &str, c: Color32) {
+    if !s.is_empty() {
+        job.append(s, 0.0, TextFormat::simple(FontId::monospace(12.5), c));
+    }
+}
+
+/// Genel kod parçası: metinler, sayılar, anahtar kelimeler, çağrılar, yorumlar.
+fn code_tokens(job: &mut LayoutJob, s: &str, base: Color32) {
+    let ch: Vec<(usize, char)> = s.char_indices().collect();
+    let mut i = 0;
+    while i < ch.len() {
+        let (bi, c) = ch[i];
+        if c == '/' && ch.get(i + 1).map(|x| x.1) == Some('/') {
+            put(job, &s[bi..], theme::FAINT);
+            return;
+        }
+        if c == '"' {
+            let mut j = i + 1;
+            let mut esc = false;
+            while j < ch.len() {
+                let cj = ch[j].1;
+                if esc {
+                    esc = false;
+                } else if cj == '\\' {
+                    esc = true;
+                } else if cj == '"' {
+                    break;
+                }
+                j += 1;
+            }
+            let end = ch.get(j + 1).map_or(s.len(), |x| x.0);
+            put(job, &s[bi..end], C_STR);
+            i = j + 1;
+            continue;
+        }
+        if c.is_ascii_digit()
+            || (c == '-'
+                && ch.get(i + 1).is_some_and(|x| x.1.is_ascii_digit())
+                && (i == 0 || !ch[i - 1].1.is_alphanumeric()))
+        {
+            let mut j = i + 1;
+            while j < ch.len() && (ch[j].1.is_ascii_alphanumeric() || ch[j].1 == '.') {
+                j += 1;
+            }
+            let end = ch.get(j).map_or(s.len(), |x| x.0);
+            put(job, &s[bi..end], C_NUM);
+            i = j;
+            continue;
+        }
+        if c.is_alphabetic()
+            || c == '_'
+            || c == '$'
+            || c == '<' && ch.get(i + 1).is_some_and(|x| x.1 == 'i' || x.1 == 'c')
+        {
+            let mut j = i + 1;
+            while j < ch.len() && (ch[j].1.is_alphanumeric() || matches!(ch[j].1, '_' | '$' | '.' | '>' | '<')) {
+                if ch[j].1 == '>' {
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            let end = ch.get(j).map_or(s.len(), |x| x.0);
+            let w = &s[bi..end];
+            let next = ch.get(j).map(|x| x.1);
+            let col = if KEYWORDS.contains(&w) {
+                C_KW
+            } else if next == Some('(') {
+                C_CALL
+            } else if w.chars().next().is_some_and(|x| x.is_uppercase()) {
+                C_TYPE
+            } else {
+                base
+            };
+            put(job, w, col);
+            i = j;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < ch.len() {
+            let cj = ch[j].1;
+            if cj == '"' || cj.is_alphanumeric() || matches!(cj, '_' | '$' | '-' | '/') {
+                break;
+            }
+            j += 1;
+        }
+        let end = ch.get(j).map_or(s.len(), |x| x.0);
+        put(
+            job,
+            &s[bi..end],
+            if s[bi..end].trim().is_empty() {
+                base
+            } else {
+                theme::MUTED
+            },
+        );
+        i = j;
+    }
+}
+
+fn opcode_color(op: &str) -> Color32 {
+    if op.starts_with("invoke") {
+        C_CALL
+    } else if op.starts_with("get") || op.starts_with("put") {
+        C_FIELD
+    } else if op.starts_with("ldc") || op.ends_with("push") || op.starts_with("iconst") || op.starts_with("lconst") {
+        C_NUM
+    } else if op.starts_with("if")
+        || op.starts_with("goto")
+        || op.ends_with("switch")
+        || op.ends_with("return")
+        || op == "athrow"
+    {
+        C_KW
+    } else if op == "new" || op.starts_with("new") || op == "checkcast" || op == "instanceof" {
+        C_TYPE
+    } else {
+        theme::SUB
+    }
+}
+
+/// Bir satırı diline göre renklendirir.
+fn highlight(text: &str, kind: LKind, lang: &str) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let base = text_color(kind, -1);
+    match lang {
+        "bytecode" => {
+            if kind == LKind::Code {
+                // "   123: opcode   argümanlar   → "çözülen metin""
+                let (code, dec) = match text.find("   \u{2192} ") {
+                    Some(p) => (&text[..p], Some(&text[p..])),
+                    None => (text, None),
+                };
+                let t = code.trim_start();
+                let lead = code.len() - t.len();
+                if let Some(colon) = t.find(": ").filter(|&c| t[..c].chars().all(|x| x.is_ascii_digit())) {
+                    put(&mut job, &code[..lead + colon + 2], theme::FAINT);
+                    let rest = &t[colon + 2..];
+                    let op_end = rest.find(' ').unwrap_or(rest.len());
+                    put(&mut job, &rest[..op_end], opcode_color(&rest[..op_end]));
+                    code_tokens(&mut job, &rest[op_end..], theme::TEXT);
+                } else {
+                    code_tokens(&mut job, code, base);
+                }
+                if let Some(d) = dec {
+                    job.append(
+                        d,
+                        0.0,
+                        TextFormat {
+                            font_id: FontId::monospace(12.5),
+                            color: C_DEC,
+                            background: Color32::from_rgba_unmultiplied(0xff, 0xd8, 0x66, 18),
+                            ..Default::default()
+                        },
+                    );
+                }
+            } else if kind == LKind::Comment {
+                put(&mut job, text, theme::FAINT);
+            } else {
+                code_tokens(&mut job, text, base);
+            }
+        }
+        "json" => json_tokens(&mut job, text),
+        "manifest" => match text.split_once(':') {
+            Some((k, v)) if !k.starts_with(' ') => {
+                put(&mut job, k, C_KEY);
+                put(&mut job, ":", theme::FAINT);
+                put(&mut job, v, theme::TEXT);
+            }
+            _ => put(&mut job, text, theme::TEXT),
+        },
+        "hex" => {
+            let (off, rest) = text.split_at(text.len().min(8));
+            put(&mut job, off, theme::FAINT);
+            let hex_end = (10 + 48).min(rest.len());
+            put(&mut job, &rest[..hex_end], theme::SUB);
+            put(&mut job, &rest[hex_end..], C_STR);
+        }
+        "pe" => {
+            if kind == LKind::Comment {
+                put(&mut job, text, theme::FAINT);
+            } else if kind == LKind::Header {
+                put(&mut job, text, C_TYPE);
+            } else if text.trim_start().starts_with("0x") {
+                code_tokens(&mut job, text, theme::TEXT);
+            } else {
+                put(&mut job, text, theme::TEXT);
+            }
+        }
+        _ => put(&mut job, text, if lang == "text" { theme::TEXT } else { base }),
+    }
+    job
+}
+
+fn json_tokens(job: &mut LayoutJob, s: &str) {
+    let ch: Vec<(usize, char)> = s.char_indices().collect();
+    let mut i = 0;
+    while i < ch.len() {
+        let (bi, c) = ch[i];
+        if c == '"' {
+            let mut j = i + 1;
+            let mut esc = false;
+            while j < ch.len() {
+                let cj = ch[j].1;
+                if esc {
+                    esc = false;
+                } else if cj == '\\' {
+                    esc = true;
+                } else if cj == '"' {
+                    break;
+                }
+                j += 1;
+            }
+            let end = ch.get(j + 1).map_or(s.len(), |x| x.0);
+            // ardından ':' geliyorsa anahtar
+            let mut k = j + 1;
+            while k < ch.len() && ch[k].1 == ' ' {
+                k += 1;
+            }
+            let is_key = ch.get(k).map(|x| x.1) == Some(':');
+            put(job, &s[bi..end], if is_key { C_KEY } else { C_STR });
+            i = j + 1;
+            continue;
+        }
+        if c.is_ascii_digit() || c == '-' {
+            let mut j = i + 1;
+            while j < ch.len() && (ch[j].1.is_ascii_digit() || matches!(ch[j].1, '.' | 'e' | 'E' | '+' | '-')) {
+                j += 1;
+            }
+            let end = ch.get(j).map_or(s.len(), |x| x.0);
+            put(job, &s[bi..end], C_NUM);
+            i = j;
+            continue;
+        }
+        if c.is_alphabetic() {
+            let mut j = i + 1;
+            while j < ch.len() && ch[j].1.is_alphabetic() {
+                j += 1;
+            }
+            let end = ch.get(j).map_or(s.len(), |x| x.0);
+            put(job, &s[bi..end], C_KW);
+            i = j;
+            continue;
+        }
+        let end = ch.get(i + 1).map_or(s.len(), |x| x.0);
+        put(
+            job,
+            &s[bi..end],
+            if c.is_whitespace() { theme::TEXT } else { theme::MUTED },
+        );
+        i += 1;
+    }
 }

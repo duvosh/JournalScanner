@@ -26,6 +26,10 @@ pub struct DLine {
     pub method: String,
     /// Eşleştirme için anahtarlar: üye adları, sınıf adları, metin sabitleri (küçük harf).
     pub refs: Vec<String>,
+    /// Kod satırının bayt kodu konumu (kod dışı satırlarda -1).
+    pub off: i32,
+    /// Satırın ait olduğu metodun sınıftaki sırası (metot dışı satırlarda -1).
+    pub midx: i32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -43,9 +47,9 @@ pub struct ClassListing {
 const MAX_LINES: usize = 60_000;
 
 #[derive(Debug, Clone)]
-enum Cp {
+pub(crate) enum Cp {
     None,
-    Utf8(String),
+    Utf8(String, Vec<u8>),
     Int(i32),
     Float(f32),
     Long(i64),
@@ -60,14 +64,14 @@ enum Cp {
     Module(u16),
 }
 
-struct R<'a> {
-    d: &'a [u8],
-    p: usize,
-    bad: bool,
+pub(crate) struct R<'a> {
+    pub(crate) d: &'a [u8],
+    pub(crate) p: usize,
+    pub(crate) bad: bool,
 }
 
 impl<'a> R<'a> {
-    fn u1(&mut self) -> u8 {
+    pub(crate) fn u1(&mut self) -> u8 {
         if self.p < self.d.len() {
             self.p += 1;
             self.d[self.p - 1]
@@ -76,13 +80,13 @@ impl<'a> R<'a> {
             0
         }
     }
-    fn u2(&mut self) -> u16 {
+    pub(crate) fn u2(&mut self) -> u16 {
         ((self.u1() as u16) << 8) | self.u1() as u16
     }
-    fn u4(&mut self) -> u32 {
+    pub(crate) fn u4(&mut self) -> u32 {
         ((self.u2() as u32) << 16) | self.u2() as u32
     }
-    fn take(&mut self, n: usize) -> &'a [u8] {
+    pub(crate) fn take(&mut self, n: usize) -> &'a [u8] {
         if self.p.saturating_add(n) <= self.d.len() {
             let s = &self.d[self.p..self.p + n];
             self.p += n;
@@ -121,32 +125,42 @@ fn mutf8(b: &[u8]) -> String {
     out
 }
 
-struct Pool(Vec<Cp>);
+pub(crate) struct Pool(pub(crate) Vec<Cp>);
 
 impl Pool {
-    fn utf(&self, i: u16) -> String {
+    pub(crate) fn utf(&self, i: u16) -> String {
         match self.0.get(i as usize) {
-            Some(Cp::Utf8(s)) => s.clone(),
+            Some(Cp::Utf8(s, _)) => s.clone(),
             _ => String::new(),
         }
     }
-    fn class(&self, i: u16) -> String {
+    pub(crate) fn utf_raw(&self, i: u16) -> &[u8] {
+        match self.0.get(i as usize) {
+            Some(Cp::Utf8(_, r)) => r,
+            _ => &[],
+        }
+    }
+    pub(crate) fn class(&self, i: u16) -> String {
         match self.0.get(i as usize) {
             Some(Cp::Class(n)) => self.utf(*n),
             _ => String::new(),
         }
     }
-    fn nat(&self, i: u16) -> (String, String) {
+    pub(crate) fn nat(&self, i: u16) -> (String, String) {
         match self.0.get(i as usize) {
             Some(Cp::Nat(n, t)) => (self.utf(*n), self.utf(*t)),
             _ => (String::new(), String::new()),
         }
     }
-    fn member(&self, i: u16) -> (String, String, String) {
+    pub(crate) fn member(&self, i: u16) -> (String, String, String) {
         match self.0.get(i as usize) {
             Some(Cp::Ref(c, nt)) => {
                 let (n, t) = self.nat(*nt);
                 (self.class(*c), n, t)
+            }
+            Some(Cp::Dyn(_, nt)) => {
+                let (n, t) = self.nat(*nt);
+                (String::new(), n, t)
             }
             _ => (String::new(), String::new(), String::new()),
         }
@@ -162,7 +176,8 @@ fn parse_pool(r: &mut R) -> Pool {
         let e = match tag {
             1 => {
                 let len = r.u2() as usize;
-                Cp::Utf8(mutf8(r.take(len)))
+                let raw = r.take(len);
+                Cp::Utf8(mutf8(raw), raw.to_vec())
             }
             3 => Cp::Int(r.u4() as i32),
             4 => Cp::Float(f32::from_bits(r.u4())),
@@ -192,7 +207,7 @@ fn parse_pool(r: &mut R) -> Pool {
 
 fn simple(internal: &str) -> String {
     let s = internal.rsplit('/').next().unwrap_or(internal);
-    s.to_string()
+    clean_ident(s)
 }
 
 /// Minecraft ara adı (net/minecraft/class_310) için okunur ad (MinecraftClient).
@@ -719,7 +734,7 @@ fn member_text(owner: &str, name: &str, desc: &str, is_method: bool, refs: &mut 
     if let Some(r) = &readable {
         refs.push(r.to_lowercase());
     }
-    let shown = readable.clone().unwrap_or_else(|| name.to_string());
+    let shown = readable.clone().unwrap_or_else(|| clean_ident(name));
     let core = if is_method {
         let (args, ret) = method_sig(desc);
         format!("{oname}.{shown}({}) : {ret}", args.join(", "))
@@ -860,6 +875,8 @@ fn code_lines(code: &[u8], cp: &Pool, method: &str, out: &mut Vec<DLine>) {
             kind: LKind::Code,
             method: method.to_string(),
             refs,
+            off: at as i32,
+            midx: -1,
         });
     }
 }
@@ -871,6 +888,8 @@ fn push(out: &mut Vec<DLine>, text: String, kind: LKind, method: &str, refs: Vec
             kind,
             method: method.to_string(),
             refs,
+            off: -1,
+            midx: -1,
         });
     }
 }
@@ -892,40 +911,82 @@ fn mixin_targets_of(a: &str) -> Vec<String> {
 }
 
 /// Sınıf dosyasını okunur satırlara çevirir.
-pub fn disassemble(data: &[u8]) -> ClassListing {
-    let mut cl = ClassListing::default();
+pub(crate) type Ann = Vec<(String, Vec<String>)>;
+
+pub(crate) struct RawField {
+    pub(crate) acc: u16,
+    pub(crate) name: String,
+    pub(crate) desc: String,
+    /// ConstantValue özniteliğinin sabit havuzu sırası (static final sabitler için).
+    pub(crate) cval: Option<u16>,
+    pub(crate) ann: Ann,
+}
+
+pub(crate) struct RawMethod {
+    pub(crate) acc: u16,
+    pub(crate) name: String,
+    pub(crate) desc: String,
+    pub(crate) max_locals: u16,
+    pub(crate) code: Vec<u8>,
+    pub(crate) ann: Ann,
+}
+
+pub(crate) struct RawClass {
+    pub(crate) cp: Pool,
+    pub(crate) major: u16,
+    pub(crate) minor: u16,
+    pub(crate) acc: u16,
+    pub(crate) this: String,
+    pub(crate) sup: String,
+    pub(crate) ifaces: Vec<String>,
+    pub(crate) fields: Vec<RawField>,
+    pub(crate) methods: Vec<RawMethod>,
+    pub(crate) cann: Ann,
+    pub(crate) source: String,
+    /// Dosyanın bir kısmı okunamadı.
+    pub(crate) bad: bool,
+    /// Sınıf dosyasının bayt uzunluğu (gömülü sınıfları kesip çıkarmak için).
+    pub(crate) len: usize,
+}
+
+/// Bir bayt dizisinin başındaki sınıf dosyasının uzunluğu (geçerli değilse None).
+pub(crate) fn class_len(data: &[u8]) -> Option<usize> {
+    if !data.starts_with(&[0xCA, 0xFE, 0xBA, 0xBE]) {
+        return None;
+    }
+    let major = u16::from_be_bytes([*data.get(6)?, *data.get(7)?]);
+    if !(45..=80).contains(&major) {
+        return None;
+    }
+    let c = parse_raw(data).ok()?;
+    (!c.bad && !c.this.is_empty() && c.len >= 32 && c.len <= data.len()).then_some(c.len)
+}
+
+/// Sınıf dosyasını ayrıştırır (çözücü ve mini JVM ortak kullanır). Bozuk dosyada okunabildiği kadarını verir.
+pub(crate) fn parse_raw(data: &[u8]) -> Result<RawClass, String> {
     let mut r = R {
         d: data,
         p: 0,
         bad: false,
     };
     if r.u4() != 0xCAFEBABE {
-        cl.error = "Bu bir Java sınıf dosyası değil (CAFEBABE imzası yok).".into();
-        return cl;
+        return Err("Bu bir Java sınıf dosyası değil (CAFEBABE imzası yok).".into());
     }
     let minor = r.u2();
     let major = r.u2();
     let cp = parse_pool(&mut r);
     if r.bad {
-        cl.error = "Sabit havuzu (constant pool) bozuk; dosya kasıtlı bozulmuş olabilir.".into();
-        return cl;
+        return Err("Sabit havuzu (constant pool) bozuk; dosya kasıtlı bozulmuş olabilir.".into());
     }
     let acc = r.u2();
     let this = cp.class(r.u2());
     let sup = cp.class(r.u2());
     let ni = r.u2();
+    let mut ifaces = Vec::new();
     for _ in 0..ni {
-        let c = cp.class(r.u2());
-        cl.interfaces.push(c);
+        ifaces.push(cp.class(r.u2()));
     }
-    cl.name = this.clone();
-    cl.super_ = sup.clone();
-    cl.access = acc;
-    let mut out: Vec<DLine> = Vec::new();
-
-    // alanlar: (erişim, ad, tanımlayıcı, annotation'lar)
-    type Ann = Vec<(String, Vec<String>)>;
-    let mut fields: Vec<(u16, String, String, Ann)> = Vec::new();
+    let mut fields: Vec<RawField> = Vec::new();
     let nf = r.u2();
     for _ in 0..nf {
         if r.bad {
@@ -936,26 +997,26 @@ pub fn disassemble(data: &[u8]) -> ClassListing {
         let fdesc = cp.utf(r.u2());
         let na = r.u2();
         let mut ann = Vec::new();
+        let mut cval = None;
         for _ in 0..na {
             let an = cp.utf(r.u2());
             let len = r.u4() as usize;
             let body = r.take(len);
             if an == "RuntimeVisibleAnnotations" || an == "RuntimeInvisibleAnnotations" {
                 ann.extend(annotations(body, &cp));
+            } else if an == "ConstantValue" && body.len() >= 2 {
+                cval = Some(((body[0] as u16) << 8) | body[1] as u16);
             }
         }
-        fields.push((fa, fname, fdesc, ann));
+        fields.push(RawField {
+            acc: fa,
+            name: fname,
+            desc: fdesc,
+            cval,
+            ann,
+        });
     }
-
-    // metotlar
-    struct M {
-        acc: u16,
-        name: String,
-        desc: String,
-        ann: Vec<(String, Vec<String>)>,
-        code: Vec<u8>,
-    }
-    let mut methods: Vec<M> = Vec::new();
+    let mut methods: Vec<RawMethod> = Vec::new();
     let nm = r.u2();
     for _ in 0..nm {
         if r.bad {
@@ -967,6 +1028,7 @@ pub fn disassemble(data: &[u8]) -> ClassListing {
         let na = r.u2();
         let mut ann = Vec::new();
         let mut code = Vec::new();
+        let mut max_locals = 0;
         for _ in 0..na {
             let an = cp.utf(r.u2());
             let len = r.u4() as usize;
@@ -976,27 +1038,24 @@ pub fn disassemble(data: &[u8]) -> ClassListing {
             } else if an == "Code" && body.len() >= 8 {
                 let mut cr = R {
                     d: body,
-                    p: 4,
+                    p: 2,
                     bad: false,
                 };
+                max_locals = cr.u2();
                 let clen = cr.u4() as usize;
                 code = cr.take(clen).to_vec();
             }
         }
-        if ma & 0x0100 != 0 {
-            cl.native_methods += 1;
-        }
-        methods.push(M {
+        methods.push(RawMethod {
             acc: ma,
             name: mname,
             desc: mdesc,
-            ann,
+            max_locals,
             code,
+            ann,
         });
     }
-
-    // sınıf annotation'ları
-    let mut cann: Vec<(String, Vec<String>)> = Vec::new();
+    let mut cann: Ann = Vec::new();
     let nca = r.u2();
     let mut source = String::new();
     for _ in 0..nca {
@@ -1012,7 +1071,94 @@ pub fn disassemble(data: &[u8]) -> ClassListing {
             source = cp.utf(((body[0] as u16) << 8) | body[1] as u16);
         }
     }
+    Ok(RawClass {
+        cp,
+        major,
+        minor,
+        acc,
+        this,
+        sup,
+        ifaces,
+        fields,
+        methods,
+        cann,
+        source,
+        bad: r.bad,
+        len: r.p,
+    })
+}
 
+/// Okunamayan / gizlenmiş adları (görünmez, yön değiştiren, kontrol karakterleri; aşırı uzun adlar)
+/// okunur bir takma ada çevirir. Normal adlar olduğu gibi kalır.
+pub fn clean_ident(s: &str) -> String {
+    let bad = |c: char| {
+        c.is_control()
+            || matches!(c as u32, 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0xFEFF | 0xFFF0..=0xFFFF | 0xE000..=0xF8FF)
+            || c == '\u{FFFD}'
+    };
+    let long = s.chars().count() > 80 && !s.contains(' ');
+    if !s.chars().any(bad) && !long {
+        return s.to_string();
+    }
+    // yol ayraçları korunur: yalnızca bozuk parçalar takma ada çevrilir
+    if s.contains('/') && !long {
+        return s.split('/').map(clean_ident).collect::<Vec<_>>().join("/");
+    }
+    let mut h: u32 = 0x811c9dc5;
+    for b in s.bytes() {
+        h = (h ^ b as u32).wrapping_mul(0x01000193);
+    }
+    format!("obf_{:06x}", h & 0xffffff)
+}
+
+pub fn disassemble(data: &[u8]) -> ClassListing {
+    let mut cl = ClassListing::default();
+    let raw = match parse_raw(data) {
+        Ok(r) => r,
+        Err(e) => {
+            cl.error = e;
+            return cl;
+        }
+    };
+    let RawClass {
+        cp,
+        major,
+        minor,
+        acc,
+        this,
+        sup,
+        ifaces,
+        fields: rfields,
+        methods: rmethods,
+        cann,
+        source,
+        bad,
+        ..
+    } = raw;
+    cl.interfaces = ifaces;
+    cl.name = this.clone();
+    cl.super_ = sup.clone();
+    cl.access = acc;
+    let mut out: Vec<DLine> = Vec::new();
+    let fields: Vec<(u16, String, String, Ann)> = rfields.into_iter().map(|f| (f.acc, f.name, f.desc, f.ann)).collect();
+    struct M {
+        acc: u16,
+        name: String,
+        desc: String,
+        ann: Ann,
+        code: Vec<u8>,
+    }
+    let methods: Vec<M> = rmethods
+        .into_iter()
+        .map(|m| M {
+            acc: m.acc,
+            name: m.name,
+            desc: m.desc,
+            ann: m.ann,
+            code: m.code,
+        })
+        .collect();
+    cl.native_methods = methods.iter().filter(|m| m.acc & 0x0100 != 0).count();
     // ---- çıktı
     let java = if major >= 45 { major - 44 } else { 0 };
     let mut head = format!("// Java sınıf dosyası, sürüm {major}.{minor}");
@@ -1023,7 +1169,7 @@ pub fn disassemble(data: &[u8]) -> ClassListing {
         head.push_str(&format!(", kaynak: {source}"));
     }
     push(&mut out, head, LKind::Comment, "", vec![]);
-    if r.bad {
+    if bad {
         push(
             &mut out,
             "// UYARI: dosyanın bir kısmı okunamadı (bozuk ya da kasıtlı karıştırılmış).".into(),
@@ -1034,7 +1180,7 @@ pub fn disassemble(data: &[u8]) -> ClassListing {
     }
     let pkg = this
         .rsplit_once('/')
-        .map(|(p, _)| p.replace('/', "."))
+        .map(|(p, _)| clean_ident(p).replace('/', "."))
         .unwrap_or_default();
     if !pkg.is_empty() {
         push(
@@ -1096,14 +1242,20 @@ pub fn disassemble(data: &[u8]) -> ClassListing {
         }
         push(
             &mut out,
-            format!("    {}{} {};", flags(*fa, FIELD_FLAGS), field_type(fdesc), fname),
+            format!(
+                "    {}{} {};",
+                flags(*fa, FIELD_FLAGS),
+                field_type(fdesc),
+                clean_ident(fname)
+            ),
             LKind::Field,
             "",
             refs,
         );
     }
 
-    for m in &methods {
+    for (mi, m) in methods.iter().enumerate() {
+        let first = out.len();
         push(&mut out, String::new(), LKind::Blank, &m.name, vec![]);
         for (a, refs) in &m.ann {
             push(&mut out, format!("    {a}"), LKind::Annot, &m.name, refs.clone());
@@ -1114,7 +1266,7 @@ pub fn disassemble(data: &[u8]) -> ClassListing {
         let sig = match m.name.as_str() {
             "<clinit>" => "    static".to_string(),
             "<init>" => format!("    {fl}{}({})", simple(&this), shown_args.join(", ")),
-            n => format!("    {fl}{ret} {n}({})", shown_args.join(", ")),
+            n => format!("    {fl}{ret} {}({})", clean_ident(n), shown_args.join(", ")),
         };
         let mut refs = vec![m.name.to_lowercase()];
         if let Some(rd) = mc_member_name(&m.name) {
@@ -1132,6 +1284,9 @@ pub fn disassemble(data: &[u8]) -> ClassListing {
         push(&mut out, format!("{sig} {{"), LKind::Method, &m.name, refs);
         code_lines(&m.code, &cp, &m.name, &mut out);
         push(&mut out, "    }".into(), LKind::Code, &m.name, vec![]);
+        for l in &mut out[first..] {
+            l.midx = mi as i32;
+        }
     }
     push(&mut out, "}".into(), LKind::Header, "", vec![]);
     if out.len() >= MAX_LINES {
