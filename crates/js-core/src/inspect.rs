@@ -5,7 +5,7 @@
 //! Öğeler önem sırasına göre dizilir; her satır kendi kanıt rengini taşır. Arayüzden bağımsızdır.
 
 use crate::concepts::{concept_tr, kind_plain};
-use crate::disasm::{disassemble, mc_class_name, LKind};
+use crate::disasm::{clean_ident, disassemble, mc_class_name, LKind};
 use crate::jar::{Finding, ScanResult};
 use crate::plain::finding_summary;
 use crate::zipr::ZipReader;
@@ -82,6 +82,73 @@ pub struct Entry {
     /// -1 = kanıt yok, 0..3 = en yüksek kanıt önemi.
     pub sev: i8,
     pub marks: Vec<Mark>,
+    /// Bu sınıfın işaretli (hile / yasaklı) sınıflarla bağlantısı: onları kullanıyor ya da onlar bunu kullanıyor.
+    pub rel: Vec<Rel>,
+    /// Bağlı olduğu bulgunun en yüksek önemi (-1 = bağlantı yok).
+    pub rel_sev: i8,
+}
+
+/// İşaretli bir sınıfla bağlantı.
+#[derive(Debug, Clone)]
+pub struct Rel {
+    /// Bağlı olunan işaretli öğenin yolu (listede seçmek için).
+    pub to_path: String,
+    /// Bağlı olunan sınıfın kısa adı ("Feature").
+    pub to_name: String,
+    /// Bağlı olunan sınıfın iç adı ("a/b/Feature").
+    pub to_cls: String,
+    pub sev: i8,
+    /// O sınıfın en önemli bulgusunun kısa adı.
+    pub finding: String,
+    /// true: bu sınıf işaretli sınıfı kullanıyor; false: işaretli sınıfın kanıt kodu bu sınıfı kullanıyor.
+    pub uses: bool,
+    /// Kullanılan üyeler (metot / alan adları; kendi kodundaki yerleri).
+    pub members: Vec<String>,
+}
+
+impl Rel {
+    /// Herkesin anlayacağı tek cümle.
+    pub fn sentence(&self) -> String {
+        let who = format!("{} bulgusu olan {} sınıfı", sev_name(self.sev), self.to_name);
+        if self.uses {
+            format!("Bu sınıf, {who}nı kullanıyor ({}).", self.finding)
+        } else {
+            let m = if self.members.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " ({})",
+                    self.members.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
+                )
+            };
+            format!("{who}nın hile kodu bu sınıfı kullanıyor{m}. Bulgu: {}.", self.finding)
+        }
+    }
+}
+
+/// Öğenin türü: listede gruplamak için (sıra, başlık). Yalnızca görünüm içindir, tespitte kullanılmaz.
+pub fn category(e: &Entry) -> (u8, &'static str) {
+    if e.name.is_empty() {
+        return (0, "Dosyanın kendisi");
+    }
+    match e.kind {
+        EKind::Class => (1, "Java sınıfları"),
+        EKind::Archive => (2, "İç jar'lar"),
+        EKind::Native => (3, "DLL / EXE"),
+        EKind::Resource => {
+            let n = e.path.rsplit('/').next().unwrap_or(&e.path).to_ascii_lowercase();
+            let ext = n.rsplit_once('.').map_or("", |x| x.1);
+            match ext {
+                "json" | "json5" | "mcmeta" | "toml" | "properties" | "cfg" | "conf" | "yml" | "yaml" | "mf"
+                | "accesswidener" | "aw" | "xml" | "ini" | "txt" | "md" | "sf" | "rsa" | "dsa" | "lang" => {
+                    (4, "Yapılandırma (JSON, manifest)")
+                }
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "ogg" | "wav" | "mp3" | "ttf" | "otf"
+                | "fsh" | "vsh" | "glsl" | "shader" | "obj" | "nbt" | "bbmodel" => (5, "Resim ve ses"),
+                _ => (6, "Diğer dosyalar"),
+            }
+        }
+    }
 }
 
 pub struct Inspect {
@@ -108,6 +175,8 @@ pub struct VLine {
     pub marks: Vec<usize>,
     /// Satırın yanına yazılacak kısa açıklama.
     pub note: String,
+    /// Satır işaretli bir sınıfla bağlantılı çalışıyorsa o bulgunun önemi (-1 = yok).
+    pub link: i8,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -125,6 +194,8 @@ pub struct View {
     pub lang: &'static str,
     /// Çözülen şifreli metin sayısı (karartılmış sınıflarda).
     pub decoded: usize,
+    /// İşaretli sınıflarla bağlantıları (sade cümleler).
+    pub links: Vec<Rel>,
 }
 
 // ---------------------------------------------------------------- kanıt -> anahtar
@@ -366,6 +437,8 @@ fn list_archive(data: &[u8], chain: &[String], depth: usize, out: &mut Vec<Entry
             String::new()
         };
         out.push(Entry {
+            rel: Vec::new(),
+            rel_sev: -1,
             path: format!("{prefix}{}", e.name),
             chain: chain.to_vec(),
             name: e.name.clone(),
@@ -544,6 +617,8 @@ fn list_blob(data: &[u8], chain: &[String], depth: usize, out: &mut Vec<Entry>) 
             format!("{prefix}{}", disp(&name))
         };
         out.push(Entry {
+            rel: Vec::new(),
+            rel_sev: -1,
             path,
             chain: chain.to_vec(),
             name: name.clone(),
@@ -620,12 +695,175 @@ impl Inspect {
     }
 
     fn build(&mut self, res: Option<&ScanResult>) {
+        self.build_entries(res);
+        self.link_related();
+        // sıralama: önem, bağlantı, dosyanın kendisi, tür (sınıf, jar, dll, yapılandırma, resim), kanıt sayısı, yol
+        self.entries.sort_by(|a, b| {
+            b.sev
+                .cmp(&a.sev)
+                .then(b.rel_sev.cmp(&a.rel_sev))
+                .then(b.name.is_empty().cmp(&a.name.is_empty()))
+                .then(category(a).0.cmp(&category(b).0))
+                .then(b.marks.len().cmp(&a.marks.len()))
+                .then(a.path.to_lowercase().cmp(&b.path.to_lowercase()))
+        });
+    }
+
+    /// İşaretli sınıflarla birlikte çalışan sınıfları bulur: işaretli sınıfı kullananlar ve işaretli sınıfın
+    /// kanıt kodunun kullandığı yardımcılar. Aynı arşiv içinde, yalnız görünüm içindir; tarama kararını değiştirmez.
+    fn link_related(&mut self) {
+        let mut by_chain: BTreeMap<Vec<String>, Vec<usize>> = BTreeMap::new();
+        for (i, e) in self.entries.iter().enumerate() {
+            if e.kind == EKind::Class && !e.cls.is_empty() && !e.name.is_empty() {
+                by_chain.entry(e.chain.clone()).or_default().push(i);
+            }
+        }
+        let mut found: Vec<(usize, Rel)> = Vec::new();
+        for (chain, idxs) in by_chain {
+            let flagged: Vec<usize> = idxs
+                .iter()
+                .copied()
+                .filter(|&i| self.entries[i].sev >= 1 && !self.entries[i].marks.is_empty())
+                .collect();
+            if flagged.is_empty() || idxs.len() > 25_000 {
+                continue;
+            }
+            let Some(arch) = archive_at(&self.data, &chain) else {
+                continue;
+            };
+            let mut zr = ZipReader::new();
+            let zip_ok = zr.open(&arch);
+            let zidx: HashMap<&str, usize> = if zip_ok {
+                zr.entries()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, z)| (z.name.as_str(), i))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+            let read = |name: &str| -> Option<Vec<u8>> {
+                match zidx.get(name) {
+                    Some(&i) => {
+                        let mut out: Vec<u8> = Vec::new();
+                        zr.read(&zr.entries()[i], &mut out, None, None, 16 << 20).then_some(out)
+                    }
+                    None => entry_bytes(&arch, name),
+                }
+            };
+            let own: HashMap<String, usize> = idxs.iter().map(|&i| (self.entries[i].cls.to_lowercase(), i)).collect();
+            let fset: HashMap<String, usize> = flagged
+                .iter()
+                .map(|&i| (self.entries[i].cls.to_lowercase(), i))
+                .collect();
+            let rel_to = |f: usize, uses: bool, members: Vec<String>| -> Rel {
+                let e = &self.entries[f];
+                Rel {
+                    to_path: e.path.clone(),
+                    to_name: simple_name(&e.cls),
+                    to_cls: e.cls.clone(),
+                    sev: e.sev,
+                    finding: e.marks.first().map(|m| short_label(&m.label)).unwrap_or_default(),
+                    uses,
+                    members,
+                }
+            };
+            // 1) işaretli sınıfın kanıt kodunun (kanıtın bulunduğu metotların) kullandığı kendi sınıfları
+            for &f in &flagged {
+                let e = &self.entries[f];
+                let Some(b) = read(&e.name) else { continue };
+                let cl = disassemble(&b);
+                let methods: Vec<&str> = e.marks.iter().map(|m| m.method.as_str()).collect();
+                let all = methods.contains(&"");
+                let mut per: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+                for l in &cl.lines {
+                    if l.method.is_empty() || !(all || methods.contains(&l.method.as_str())) {
+                        continue;
+                    }
+                    for r in &l.refs {
+                        let Some(&t) = own.get(r.as_str()) else { continue };
+                        if t == f || fset.contains_key(r.as_str()) {
+                            continue;
+                        }
+                        let v = per.entry(t).or_default();
+                        if let Some(m) = member_after(&l.text, &simple_name(&self.entries[t].cls)) {
+                            if !v.contains(&m) && v.len() < 12 {
+                                v.push(m);
+                            }
+                        }
+                    }
+                }
+                for (t, members) in per.into_iter().take(80) {
+                    found.push((t, rel_to(f, false, members)));
+                }
+            }
+            // 2) işaretli sınıfı kullanan sınıflar (sabit havuzundaki sınıf adlarıyla hızlı ön eleme)
+            for &i in &idxs {
+                if found.len() > 20_000 {
+                    break;
+                }
+                let ent = &self.entries[i];
+                if fset.contains_key(&ent.cls.to_lowercase()) {
+                    continue;
+                }
+                let Some(b) = read(&ent.name) else { continue };
+                let Ok(raw) = crate::disasm::parse_raw(&b) else {
+                    continue;
+                };
+                let mut hit: Vec<usize> = Vec::new();
+                for c in &raw.cp.0 {
+                    if let crate::disasm::Cp::Class(n) = c {
+                        if let Some(&f) = fset.get(&raw.cp.utf(*n).to_lowercase()) {
+                            if !hit.contains(&f) {
+                                hit.push(f);
+                            }
+                        }
+                    }
+                }
+                if hit.is_empty() {
+                    continue;
+                }
+                let cl = disassemble(&b);
+                for f in hit {
+                    let key = self.entries[f].cls.to_lowercase();
+                    let mut members: Vec<String> = Vec::new();
+                    if raw.sup.eq_ignore_ascii_case(&self.entries[f].cls) {
+                        members.push("türediği sınıf".into());
+                    }
+                    for l in &cl.lines {
+                        if !l.method.is_empty() && l.refs.contains(&key) {
+                            let m = format!("{}()", clean_ident(&l.method));
+                            if !members.contains(&m) && members.len() < 12 {
+                                members.push(m);
+                            }
+                        }
+                    }
+                    found.push((i, rel_to(f, true, members)));
+                }
+            }
+        }
+        for (i, r) in found {
+            let e = &mut self.entries[i];
+            if e.rel.iter().any(|x| x.to_cls == r.to_cls && x.uses == r.uses) {
+                continue;
+            }
+            e.rel_sev = e.rel_sev.max(r.sev);
+            e.rel.push(r);
+        }
+        for e in &mut self.entries {
+            e.rel.sort_by(|a, b| b.sev.cmp(&a.sev).then(a.to_name.cmp(&b.to_name)));
+        }
+    }
+
+    fn build_entries(&mut self, res: Option<&ScanResult>) {
         let data = self.data.clone();
         if data.starts_with(b"PK\x03\x04") || data.starts_with(b"PK\x05\x06") {
             list_archive(&data, &[], 0, &mut self.entries);
         } else if data.starts_with(b"MZ") {
             self.is_pe = true;
             self.entries.push(Entry {
+                rel: Vec::new(),
+                rel_sev: -1,
                 path: self.name.clone(),
                 chain: Vec::new(),
                 name: String::new(),
@@ -638,6 +876,8 @@ impl Inspect {
             list_blob(&data, &[], 0, &mut self.entries);
         } else if data.starts_with(&[0xCA, 0xFE, 0xBA, 0xBE]) {
             self.entries.push(Entry {
+                rel: Vec::new(),
+                rel_sev: -1,
                 path: self.name.clone(),
                 chain: Vec::new(),
                 name: String::new(),
@@ -649,6 +889,8 @@ impl Inspect {
             });
         } else {
             self.entries.push(Entry {
+                rel: Vec::new(),
+                rel_sev: -1,
                 path: self.name.clone(),
                 chain: Vec::new(),
                 name: String::new(),
@@ -750,12 +992,6 @@ impl Inspect {
             }
         }
         self.file_marks.sort_by_key(|m| std::cmp::Reverse(m.sev));
-        self.entries.sort_by(|a, b| {
-            b.sev
-                .cmp(&a.sev)
-                .then(b.marks.len().cmp(&a.marks.len()))
-                .then(a.path.cmp(&b.path))
-        });
     }
 
     fn map_hidden_classes(&self, by_cls: &mut BTreeMap<(Vec<String>, String), usize>) {
@@ -807,6 +1043,7 @@ impl Inspect {
         let mut v = View {
             title: e.path.clone(),
             reasons: e.marks.clone(),
+            links: e.rel.clone(),
             ..Default::default()
         };
         let Some(bytes) = self.bytes_of(e) else {
@@ -1087,6 +1324,7 @@ fn class_view(bytes: &[u8], v: &mut View, loader: &dyn Fn(&str) -> Option<Vec<u8
             }
         }
         v.lines.push(VLine {
+            link: -1,
             no,
             text,
             kind: l.kind,
@@ -1096,6 +1334,112 @@ fn class_view(bytes: &[u8], v: &mut View, loader: &dyn Fn(&str) -> Option<Vec<u8
         });
     }
     v.reason_line = reason_line;
+    mark_links(&cl.lines, v);
+}
+
+/// Kanıtı olmayan ama işaretli sınıflarla birlikte çalışan satırları etiketler.
+fn mark_links(lines: &[crate::disasm::DLine], v: &mut View) {
+    if v.links.is_empty() {
+        return;
+    }
+    let links = v.links.clone();
+    for (no, l) in lines.iter().enumerate() {
+        let Some(vl) = v.lines.get_mut(no) else { break };
+        if vl.sev >= 1 {
+            continue;
+        }
+        let mut best: Option<(&Rel, String)> = None;
+        for r in &links {
+            let note = if r.uses {
+                let key = r.to_cls.to_lowercase();
+                if l.kind == LKind::Header && l.text.ends_with('{') {
+                    Some(format!(
+                        "Bağlantı: {} ({}) sınıfıyla birlikte çalışıyor",
+                        r.to_name, r.finding
+                    ))
+                } else if l.refs.contains(&key) {
+                    Some(format!(
+                        "Bağlantı: {} sınıfını kullanıyor — o sınıfta {} bulgusu var ({})",
+                        r.to_name,
+                        sev_name(r.sev),
+                        r.finding
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                let mname = clean_ident(&l.method);
+                let hit = match l.kind {
+                    LKind::Method => r.members.iter().any(|m| m.trim_end_matches("()") == mname),
+                    LKind::Field => r
+                        .members
+                        .iter()
+                        .any(|m| !m.ends_with("()") && l.text.split_whitespace().any(|w| w.trim_end_matches(';') == m)),
+                    LKind::Header => l.text.ends_with('{'),
+                    _ => false,
+                };
+                hit.then(|| {
+                    if l.kind == LKind::Header {
+                        format!(
+                            "Bağlantı: {} sınıfının hile kodu bu sınıfı kullanıyor ({})",
+                            r.to_name, r.finding
+                        )
+                    } else {
+                        format!(
+                            "Bağlantı: {} sınıfının hile kodu bunu kullanıyor — {} bulgusu: {}",
+                            r.to_name,
+                            sev_name(r.sev),
+                            r.finding
+                        )
+                    }
+                })
+            };
+            if let Some(n) = note {
+                if best.as_ref().is_none_or(|b| r.sev > b.0.sev) {
+                    best = Some((r, n));
+                }
+            }
+        }
+        if let Some((r, n)) = best {
+            vl.link = r.sev;
+            if vl.note.is_empty() {
+                vl.note = n;
+            }
+        }
+    }
+    if v.reasons.is_empty() {
+        let names: Vec<String> = links.iter().take(3).map(|r| r.to_name.clone()).collect();
+        v.role.push_str(&format!(
+            " Bu sınıfta doğrudan kanıt yok; ama işaretli sınıflarla ({}) birlikte çalışıyor. İlgili satırlar mor \"Bağlantı\" notuyla işaretli.",
+            names.join(", ")
+        ));
+    }
+}
+
+/// "a/b/Feature$1" -> "Feature$1" (okunmaz karakterler temizlenmiş).
+fn simple_name(cls: &str) -> String {
+    clean_ident(cls.rsplit('/').next().unwrap_or(cls))
+}
+
+/// Bayt kodu satırında "Sinif.uye" geçiyorsa üyenin adı ("invokevirtual Helper.foo(...)" -> "foo()").
+fn member_after(text: &str, simple: &str) -> Option<String> {
+    let pat = format!("{simple}.");
+    let mut from = 0;
+    while let Some(p) = text[from..].find(&pat) {
+        let at = from + p;
+        let ok_before = at == 0 || !text[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '$');
+        let rest = &text[at + pat.len()..];
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$' || *c == '<' || *c == '>')
+            .collect();
+        if ok_before && !name.is_empty() {
+            let call = rest[name.len()..].starts_with('(');
+            return Some(if call { format!("{name}()") } else { name });
+        }
+        from = at + pat.len();
+    }
+    None
 }
 
 /// "KillAura (çevredeki ...)" -> "KillAura"; yalnızca sondaki açıklama parantezi atılır.
@@ -1123,6 +1467,7 @@ fn archive_view(ins: &Inspect, e: &Entry, v: &mut View) {
     sorted.sort_by(|a, b| b.sev.cmp(&a.sev).then(a.name.cmp(&b.name)));
     for (no, x) in sorted.iter().take(5000).enumerate() {
         v.lines.push(VLine {
+            link: -1,
             no,
             text: format!("{:<14} {}", sev_name(x.sev), x.name),
             kind: LKind::Code,
@@ -1294,6 +1639,7 @@ fn resource_view(bytes: &[u8], v: &mut View) {
                 0
             };
             v.lines.push(VLine {
+                link: -1,
                 no,
                 text: l.chars().take(4000).collect(),
                 kind: LKind::Code,
@@ -1316,6 +1662,7 @@ fn resource_view(bytes: &[u8], v: &mut View) {
                 .map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' })
                 .collect();
             v.lines.push(VLine {
+                link: -1,
                 no,
                 text: format!("{:08x}  {:<48} {}", no * 16, hex.join(" "), asc),
                 kind: LKind::Code,
@@ -1427,6 +1774,8 @@ struct Pe {
     secs: Vec<(String, u32, u32, u32, u32)>, // ad, rva, vsize, raw_ptr, raw_size
     imps: Vec<(String, String)>,
     exps: Vec<String>,
+    /// Dijital imza (Authenticode) bloğunun boyutu; 0 = imzasız.
+    cert: u32,
 }
 
 /// Unix zamanı -> "2026-08-31 12:04 UTC" (derleyicinin yazdığı değer; sahte olabilir).
@@ -1562,6 +1911,7 @@ fn parse_pe(d: &[u8]) -> Option<Pe> {
         secs,
         imps,
         exps,
+        cert: rd32(d, dd + 36),
     })
 }
 
@@ -1608,6 +1958,322 @@ fn cheat_term_note(s: &str) -> String {
     }
 }
 
+/// DLL'in içe aktardığı fonksiyonlardan çıkan yetenekler: (ad, sade açıklama, fonksiyonlar, en az kaç tanesi).
+/// Hepsi BİLGİDİR: meşru programlar da bu yetenekleri kullanır; tarama kararını değiştirmez.
+static CAPS: &[(&str, &str, &[&str], usize)] = &[
+    (
+        "Başka bir programa kod yerleştirme (enjeksiyon)",
+        "Başka bir programın belleğine yazıp orada kod çalıştırabilir. Hile enjektörlerinin temel işi budur.",
+        &[
+            "OpenProcess",
+            "VirtualAllocEx",
+            "WriteProcessMemory",
+            "CreateRemoteThread",
+            "CreateRemoteThreadEx",
+            "NtCreateThreadEx",
+            "RtlCreateUserThread",
+            "QueueUserAPC",
+            "SetThreadContext",
+            "NtWriteVirtualMemory",
+            "NtAllocateVirtualMemory",
+        ],
+        3,
+    ),
+    (
+        "Başka bir programın belleğini okuma",
+        "Başka bir programın (ör. Minecraft) belleğindeki verileri okuyabilir.",
+        &["ReadProcessMemory", "NtReadVirtualMemory"],
+        1,
+    ),
+    (
+        "Java'ya (Minecraft'a) bağlanma",
+        "Çalışan Java oyununa bağlanıp Java kodunu çağırabilir veya değiştirebilir.",
+        &[
+            "JNI_GetCreatedJavaVMs",
+            "JNI_CreateJavaVM",
+            "JNI_GetDefaultJavaVMInitArgs",
+        ],
+        1,
+    ),
+    (
+        "Sahte fare / klavye girdisi",
+        "Kullanıcı basmadan tıklama veya tuş basışı üretebilir (otomatik tıklayıcılar böyle çalışır).",
+        &["SendInput", "mouse_event", "keybd_event"],
+        1,
+    ),
+    (
+        "Tuşları doğrudan okuma",
+        "Klavye / fare tuşlarının durumunu oyundan bağımsız okuyabilir (hile menüsü tuşları).",
+        &[
+            "GetAsyncKeyState",
+            "SetWindowsHookExA",
+            "SetWindowsHookExW",
+            "RegisterRawInputDevices",
+        ],
+        1,
+    ),
+    (
+        "Oyunun ekran çizimine kanca (oyun üstü menü)",
+        "Oyunun her karede ekranı çizdiği yere girip üstüne kendi menüsünü çizebilir.",
+        &["wglSwapBuffers", "SwapBuffers"],
+        1,
+    ),
+    (
+        "Çalışan programları listeleme",
+        "Bilgisayarda çalışan programları gezip birini (ör. javaw.exe) bulabilir.",
+        &[
+            "CreateToolhelp32Snapshot",
+            "Process32FirstW",
+            "Process32First",
+            "EnumProcesses",
+            "Module32FirstW",
+        ],
+        1,
+    ),
+    (
+        "İncelemeden kaçma",
+        "Bir hata ayıklayıcıyla incelenip incelenmediğini kontrol edebilir.",
+        &[
+            "CheckRemoteDebuggerPresent",
+            "NtQueryInformationProcess",
+            "NtSetInformationThread",
+            "ZwQueryInformationProcess",
+        ],
+        1,
+    ),
+    (
+        "Başka program başlatma",
+        "Başka bir programı veya komutu çalıştırabilir.",
+        &[
+            "CreateProcessW",
+            "CreateProcessA",
+            "ShellExecuteW",
+            "ShellExecuteA",
+            "ShellExecuteExW",
+            "WinExec",
+        ],
+        1,
+    ),
+    (
+        "Dosya silme",
+        "Dosya silebilir (iz silme araçlarında da kullanılır; meşru programlarda yaygındır).",
+        &["DeleteFileW", "DeleteFileA", "NtDuplicateObject"],
+        1,
+    ),
+    (
+        "Ekran görüntüsü alma",
+        "Ekranın görüntüsünü kopyalayabilir.",
+        &["BitBlt", "CreateCompatibleBitmap", "GetDIBits"],
+        2,
+    ),
+    (
+        "Kayıt defterine yazma",
+        "Windows kayıt defterine değer yazabilir.",
+        &["RegSetValueExW", "RegSetValueExA", "RegCreateKeyExW", "RegCreateKeyExA"],
+        1,
+    ),
+    (
+        "Şifreli veri çözme",
+        "Şifrelenmiş veriyi çözebilir (gizli ayar, lisans ya da gömülü kod).",
+        &["CryptDecrypt", "BCryptDecrypt", "CryptUnprotectData"],
+        1,
+    ),
+];
+
+/// İnternet kitaplıkları (içe aktarılan DLL adı -> açıklama).
+static NET_DLLS: &[&str] = &["ws2_32.dll", "winhttp.dll", "wininet.dll", "urlmon.dll", "wsock32.dll"];
+
+/// Paketleyici / koruyucu bölüm adları.
+static PACKERS: &[(&str, &str)] = &[
+    ("UPX0", "UPX"),
+    ("UPX1", "UPX"),
+    (".vmp0", "VMProtect"),
+    (".vmp1", "VMProtect"),
+    (".vmp2", "VMProtect"),
+    (".themida", "Themida"),
+    (".winlice", "WinLicense"),
+    (".enigma1", "Enigma Protector"),
+    (".enigma2", "Enigma Protector"),
+    (".aspack", "ASPack"),
+    (".adata", "ASPack"),
+    (".MPRESS1", "MPRESS"),
+    (".MPRESS2", "MPRESS"),
+    (".petite", "Petite"),
+    (".nsp0", "NsPack"),
+    (".packed", "paketleyici"),
+    (".obsidium", "Obsidium"),
+];
+
+/// Bir bayt dizisinin karmaşıklığı (0..8). 7.2 üstü: sıkıştırılmış ya da şifrelenmiş veri.
+fn entropy(d: &[u8]) -> f64 {
+    if d.is_empty() {
+        return 0.0;
+    }
+    let mut f = [0u64; 256];
+    for &b in d {
+        f[b as usize] += 1;
+    }
+    let n = d.len() as f64;
+    f.iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| {
+            let p = c as f64 / n;
+            -p * p.log2()
+        })
+        .sum()
+}
+
+/// Sürüm bilgisi (VS_VERSIONINFO) metinleri: ürün adı, şirket, açıklama, asıl dosya adı.
+fn version_info(d: &[u8]) -> Vec<(&'static str, String)> {
+    let keys: [(&str, &'static str); 5] = [
+        ("ProductName", "Ürün adı"),
+        ("FileDescription", "Açıklama"),
+        ("CompanyName", "Şirket"),
+        ("OriginalFilename", "Asıl dosya adı"),
+        ("FileVersion", "Sürüm"),
+    ];
+    let mut out = Vec::new();
+    for (k, label) in keys {
+        let mut pat: Vec<u8> = k.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+        pat.extend([0, 0]);
+        let Some(pos) = find_from(d, 0, &pat) else { continue };
+        if pos < 6 {
+            continue;
+        }
+        let start = pos - 6;
+        let mut p = pos + pat.len();
+        p = start + ((p - start + 3) & !3);
+        let mut w: Vec<u16> = Vec::new();
+        while p + 1 < d.len() && w.len() < 120 {
+            let c = u16::from_le_bytes([d[p], d[p + 1]]);
+            if c == 0 {
+                break;
+            }
+            w.push(c);
+            p += 2;
+        }
+        let v = String::from_utf16_lossy(&w).trim().to_string();
+        if !v.is_empty() && v.chars().all(|c| !c.is_control()) {
+            out.push((label, v));
+        }
+    }
+    out
+}
+
+/// "Java_ops_ec_Foo_bar__I" -> ("ops.ec.Foo", "bar"). JNI ad kodlaması: _1 = '_', _0xxxx = unicode.
+fn decode_jni(sym: &str) -> Option<(String, String)> {
+    let body = sym.strip_prefix("Java_")?;
+    let body = body.split("__").next().unwrap_or(body);
+    let mut parts: Vec<String> = vec![String::new()];
+    let c: Vec<char> = body.chars().collect();
+    let mut i = 0;
+    while i < c.len() {
+        if c[i] == '_' {
+            match c.get(i + 1) {
+                Some('1') => {
+                    parts.last_mut()?.push('_');
+                    i += 2;
+                }
+                Some('0') => {
+                    let hex: String = c.iter().skip(i + 2).take(4).collect();
+                    let ch = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)?;
+                    parts.last_mut()?.push(ch);
+                    i += 6;
+                }
+                Some('2') | Some('3') => i += 2,
+                _ => {
+                    parts.push(String::new());
+                    i += 1;
+                }
+            }
+        } else {
+            parts.last_mut()?.push(c[i]);
+            i += 1;
+        }
+    }
+    if parts.len() < 2 {
+        return None;
+    }
+    let m = parts.pop()?;
+    Some((parts.join("."), m))
+}
+
+/// Metin Java / Minecraft koduna işaret ediyor mu? (sade açıklama, dikkat çekici mi)
+fn java_string_note(s: &str) -> Option<String> {
+    java_string_info(s).map(|x| x.0)
+}
+
+fn java_string_info(s: &str) -> Option<(String, bool)> {
+    let t = s.trim();
+    if t.contains("Ljava/lang/String;[BII)Ljava/lang/Class;") || t == "defineClass" || t == "defineAnonymousClass" {
+        return Some((
+            "Bellekten Java sınıfı yükleme (defineClass): DLL gizli Java kodunu çalışan oyuna yükleyebilir.".into(),
+            true,
+        ));
+    }
+    if let Some(c) = t
+        .split(|c: char| !(c.is_alphanumeric() || c == '/' || c == '_' || c == '$'))
+        .find(|w| w.starts_with("net/minecraft/") || w.starts_with("com/mojang/"))
+    {
+        let readable = mc_class_name(c).map(|r| format!(" ({r})")).unwrap_or_default();
+        return Some((
+            format!("Minecraft sınıfının adı{readable}: DLL bu sınıfa Java üzerinden erişebilir."),
+            true,
+        ));
+    }
+    let is_member = ["method_", "field_", "func_", "comp_"].iter().any(|p| {
+        t.strip_prefix(p)
+            .is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit()))
+    });
+    if is_member {
+        let readable = crate::disasm::mc_member_name(t)
+            .map(|r| format!(" ({r})"))
+            .unwrap_or_default();
+        return Some((
+            format!("Minecraft metot / alan adı{readable}: DLL bu koda Java üzerinden erişebilir."),
+            true,
+        ));
+    }
+    if t.starts_with('(') && t.contains(')') && t.contains("Lnet/minecraft/") {
+        return Some((
+            "Minecraft koduna ait metot imzası: DLL bu metodu Java üzerinden çağırabilir.".into(),
+            true,
+        ));
+    }
+    if t.starts_with('(') && t.contains(')') && t.contains("Ljava/") {
+        return Some(("Java metot imzası (DLL Java kodunu çağırıyor).".into(), false));
+    }
+    if t.starts_with("java/lang/")
+        || t.starts_with("java/util/")
+        || t.starts_with("sun/")
+        || t.starts_with("jdk/internal")
+    {
+        return Some(("Java'nın kendi sınıfının adı (DLL Java ile çalışıyor).".into(), false));
+    }
+    None
+}
+
+/// Dikkat çeken metin: internet adresi, Minecraft klasörü, kayıt defteri, Discord.
+fn notable_string(s: &str) -> Option<&'static str> {
+    let l = s.to_lowercase();
+    if l.contains("discord.com/api/webhooks") || l.contains("discordapp.com/api/webhooks") {
+        return Some("Discord'a veri gönderme adresi (webhook).");
+    }
+    if l.contains("http://") || l.contains("https://") {
+        return Some("İnternet adresi: DLL bu adrese bağlanabilir.");
+    }
+    if l.contains(".minecraft") || l.contains("javaw.exe") || l.contains("lunarclient") || l.contains("badlion") {
+        return Some("Minecraft ile ilgili dosya / program adı.");
+    }
+    if l.contains("software\\") || l.starts_with("hkey_") {
+        return Some("Kayıt defteri yolu.");
+    }
+    if l.contains("\\prefetch") || l.contains("$usnjrnl") || l.contains("fsutil usn") || l.contains("recent\\") {
+        return Some("Windows iz kayıtlarının yolu (iz silme araçlarında görülür).");
+    }
+    None
+}
+
 fn pe_view(bytes: &[u8], v: &mut View) {
     v.lang = "pe";
     let mut reason_line: Vec<Option<usize>> = vec![None; v.reasons.len()];
@@ -1616,36 +2282,169 @@ fn pe_view(bytes: &[u8], v: &mut View) {
         v.reason_line = reason_line;
         return;
     };
-    v.role = if pe.is_dll {
-        "Windows DLL'i: tek başına çalışmaz, başka bir programın (ör. Minecraft) içine yüklenir.".into()
-    } else {
-        "Windows programı (exe).".into()
+    let arch = match pe.machine {
+        0x8664 => "64-bit (x64)",
+        0x14c => "32-bit (x86)",
+        0xaa64 => "ARM64",
+        _ if pe.is64 => "64-bit",
+        _ => "32-bit",
     };
-    v.facts.push((
-        "Mimari".into(),
-        format!("{} ({:#06x})", if pe.is64 { "64-bit" } else { "32-bit" }, pe.machine),
-    ));
+    let ver = version_info(bytes);
+    v.facts
+        .push(("Tür".into(), if pe.is_dll { "DLL".into() } else { "EXE".into() }));
+    v.facts.push(("Mimari".into(), arch.into()));
     v.facts.push(("Derleme zamanı".into(), unix_date(pe.timestamp)));
+    v.facts.push((
+        "Dijital imza".into(),
+        if pe.cert > 0 {
+            "var (imzalayan doğrulanmadı)".into()
+        } else {
+            "yok".into()
+        },
+    ));
+    for (k, val) in ver.iter().filter(|(k, _)| matches!(*k, "Ürün adı" | "Şirket")) {
+        v.facts.push(((*k).into(), val.clone()));
+    }
     v.facts
         .push(("İçe aktarılan".into(), format!("{} fonksiyon", pe.imps.len())));
+
+    let imp_names: Vec<&str> = pe.imps.iter().map(|(_, f)| f.as_str()).collect();
+    let imp_dlls: Vec<String> = pe.imps.iter().map(|(d, _)| d.to_lowercase()).collect();
+    let strs = strings_of(bytes, 6, 20_000);
+    let packers: Vec<(&str, &str)> = pe
+        .secs
+        .iter()
+        .filter_map(|(n, ..)| PACKERS.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).copied())
+        .collect();
+    let java_exports: Vec<&String> = pe
+        .exps
+        .iter()
+        .filter(|x| x.starts_with("Java_") || x.starts_with("JNI_On") || x.starts_with("Agent_On"))
+        .collect();
+
     let mut lines: Vec<(String, i8, String)> = Vec::new();
-    lines.push(("// BÖLÜMLER (sections)".into(), -2, String::new()));
-    for (n, rva, vs, _, rs) in &pe.secs {
+    // ---- özet: bu dosya ne yapabilir
+    lines.push((
+        "// ÖZET: BU DOSYA NE YAPABİLİR (içe aktardığı fonksiyonlardan; tek başına karar değildir)".into(),
+        -2,
+        String::new(),
+    ));
+    let mut ncap = 0;
+    for (name, explain, funcs, min) in CAPS {
+        let hits: Vec<&str> = funcs.iter().copied().filter(|f| imp_names.contains(f)).collect();
+        if hits.len() >= *min {
+            ncap += 1;
+            lines.push((format!("  • {name}   [{}]", hits.join(", ")), 0, (*explain).into()));
+        }
+    }
+    if !java_exports.is_empty() {
+        ncap += 1;
+        lines.push((
+            format!(
+                "  • Java kodunun çağırdığı yerel fonksiyonlar   [{} adet]",
+                java_exports.len()
+            ),
+            0,
+            "Java'daki bazı metotların asıl kodu bu dosyada (JNIC gibi yerel koda gizleme veya Java ajanı).".into(),
+        ));
+    }
+    let net: Vec<&str> = NET_DLLS
+        .iter()
+        .copied()
+        .filter(|d| imp_dlls.iter().any(|x| x == d))
+        .collect();
+    if !net.is_empty() {
+        ncap += 1;
+        lines.push((
+            format!("  • İnternet bağlantısı   [{}]", net.join(", ")),
+            0,
+            "İnternete bağlanabilir (lisans, güncelleme veya veri gönderme).".into(),
+        ));
+    }
+    let hooklib = strs
+        .iter()
+        .find(|s| s.contains("MH_CreateHook") || s.contains("MinHook") || s.contains("DetourAttach"));
+    if let Some(h) = hooklib {
+        ncap += 1;
+        lines.push((
+            format!("  • Fonksiyon kancalama kütüphanesi   [{}]", h.trim()),
+            0,
+            "Başka bir programın fonksiyonlarını yolundan saptırabilir (MinHook / Detours).".into(),
+        ));
+    }
+    for (_, p) in &packers {
+        ncap += 1;
+        lines.push((
+            format!("  • Paketlenmiş / korumalı: {p}"),
+            0,
+            "Kodu sıkıştırılmış ya da şifrelenmiş; içi incelemeyi zorlaştırmak için.".into(),
+        ));
+    }
+    if let Some((_, orig)) = ver.iter().find(|(k, _)| *k == "Asıl dosya adı") {
+        let cur = v.title.rsplit(['/', '\\']).next().unwrap_or(&v.title).to_lowercase();
+        let o = orig.to_lowercase();
+        if !cur.is_empty()
+            && !cur.starts_with("gömülü")
+            && !cur.contains(o.trim_end_matches(".dll").trim_end_matches(".exe"))
+        {
+            ncap += 1;
+            lines.push((
+                format!("  • Dosyanın asıl adı: {orig}"),
+                0,
+                "Derlenirken verilen ad şimdiki addan farklı: dosyanın adı değiştirilmiş olabilir.".into(),
+            ));
+        }
+    }
+    if ncap == 0 {
+        lines.push(("  (dikkat çeken bir yetenek görülmedi)".into(), -1, String::new()));
+    }
+    v.facts.push(("Yetenek".into(), ncap.to_string()));
+    if !ver.is_empty() {
+        lines.push((String::new(), -1, String::new()));
+        lines.push((
+            "// SÜRÜM BİLGİSİ (dosyanın kendini nasıl tanıttığı)".into(),
+            -2,
+            String::new(),
+        ));
+        for (k, val) in &ver {
+            lines.push((format!("    {k:<16} {val}"), -1, String::new()));
+        }
+    }
+    // ---- bölümler (+ karmaşıklık)
+    lines.push((String::new(), -1, String::new()));
+    lines.push((
+        "// BÖLÜMLER (sections) — karmaşıklık 7.2 üstü: sıkıştırılmış / şifreli".into(),
+        -2,
+        String::new(),
+    ));
+    for (n, rva, vs, rp, rs) in &pe.secs {
+        let raw = bytes
+            .get(*rp as usize..(*rp as usize).saturating_add(*rs as usize).min(bytes.len()))
+            .unwrap_or(&[]);
+        let ent = entropy(raw);
+        let packer = PACKERS.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|x| x.1);
         let odd = !n.is_empty()
             && ![
                 ".text", ".rdata", ".data", ".pdata", ".rsrc", ".reloc", ".tls", ".idata", ".edata", ".bss", ".CRT",
+                ".gfids", ".00cfg", ".didat", "_RDATA", ".fptable", ".voltbl",
             ]
             .contains(&n.as_str());
+        let note = if let Some(p) = packer {
+            format!("{p} paketleyici / koruyucu bölümü.")
+        } else if ent > 7.2 && raw.len() > 4096 {
+            "Çok karmaşık veri: sıkıştırılmış ya da şifrelenmiş içerik (paketlenmiş kod olabilir).".into()
+        } else if odd {
+            "Alışılmadık bölüm adı: paketleyici / koruyucu izi olabilir.".into()
+        } else {
+            String::new()
+        };
         lines.push((
-            format!("    {n:<10} rva={rva:#010x}  bellek={vs:<10} disk={rs}"),
-            if odd { 0 } else { -1 },
-            if odd {
-                "Alışılmadık bölüm adı: paketleyici/koruyucu (VMProtect, Themida vb.) izi olabilir.".into()
-            } else {
-                String::new()
-            },
+            format!("    {n:<10} rva={rva:#010x}  bellek={vs:<10} disk={rs:<10} karmaşıklık={ent:.2}"),
+            if note.is_empty() { -1 } else { 0 },
+            note,
         ));
     }
+    // ---- gömülü içerik
     let parts = carve(bytes);
     if !parts.is_empty() {
         v.facts.push(("Gömülü içerik".into(), format!("{} parça", parts.len())));
@@ -1672,6 +2471,58 @@ fn pe_view(bytes: &[u8], v: &mut View) {
             ));
         }
     }
+    // ---- Java / Minecraft bağlantıları
+    // dikkat çekici olanlar (Minecraft adları, bellekten sınıf yükleme) önce ve işaretli; Java'nın genel adları sonra, işaretsiz
+    let mut java_strs: Vec<(String, String, bool)> = strs
+        .iter()
+        .filter_map(|s| java_string_info(s).map(|(n, strong)| (s.clone(), n, strong)))
+        .take(3000)
+        .collect();
+    java_strs.sort_by_key(|x| !x.2);
+    if !java_exports.is_empty() || !java_strs.is_empty() {
+        v.facts.push((
+            "Java bağlantısı".into(),
+            format!(
+                "{} fonksiyon, {} Minecraft / yükleme adı",
+                java_exports.len(),
+                java_strs.iter().filter(|x| x.2).count()
+            ),
+        ));
+        lines.push((String::new(), -1, String::new()));
+        lines.push(("// JAVA / MINECRAFT BAĞLANTILARI".into(), -2, String::new()));
+        for x in java_exports.iter().take(5000) {
+            let (text, note) = if let Some((cls, m)) = decode_jni(x) {
+                (
+                    format!("    {x}   =>  {cls}.{m}()"),
+                    format!("Java'daki {cls} sınıfının {m}() metodunun kodu bu dosyada çalışıyor."),
+                )
+            } else if x.starts_with("JNI_OnLoad") {
+                (
+                    format!("    {x}"),
+                    "Java bu dosyayı yüklediği anda çalışan başlangıç fonksiyonu.".into(),
+                )
+            } else if x.as_str() == "Agent_OnAttach" {
+                (
+                    format!("    {x}"),
+                    "Çalışan bir Java oyununa SONRADAN bağlanan Java ajanı (enjeksiyonla eklenebilir).".into(),
+                )
+            } else {
+                (
+                    format!("    {x}"),
+                    "Java ajanı: oyun başlarken yüklenir ve Java kodunu değiştirebilir.".into(),
+                )
+            };
+            lines.push((text, 0, note));
+        }
+        for (s, n, strong) in &java_strs {
+            lines.push((
+                format!("    {s}"),
+                if *strong { 0 } else { -1 },
+                if *strong { n.clone() } else { String::new() },
+            ));
+        }
+    }
+    // ---- içe aktarılanlar
     lines.push((String::new(), -1, String::new()));
     lines.push(("// İÇE AKTARILAN FONKSİYONLAR (imports)".into(), -2, String::new()));
     let mut last_dll = String::new();
@@ -1687,29 +2538,47 @@ fn pe_view(bytes: &[u8], v: &mut View) {
             risky.map(|(_, e)| e.to_string()).unwrap_or_default(),
         ));
     }
-    if !pe.exps.is_empty() {
+    let other_exps: Vec<&String> = pe.exps.iter().filter(|x| !java_exports.contains(x)).collect();
+    if !other_exps.is_empty() {
         lines.push((String::new(), -1, String::new()));
         lines.push(("// DIŞA AKTARILAN FONKSİYONLAR (exports)".into(), -2, String::new()));
-        for x in pe.exps.iter().take(5000) {
-            let java = x.starts_with("Java_") || x.starts_with("JNI_") || x == "Agent_OnLoad" || x == "Agent_OnAttach";
-            lines.push((
-                format!("    {x}"),
-                if java { 0 } else { -1 },
-                if java {
-                    "Java'ya bağlanan yerel fonksiyon (Java kodu bu DLL'i çağırır).".into()
-                } else {
-                    String::new()
-                },
-            ));
+        for x in other_exps.iter().take(5000) {
+            lines.push((format!("    {x}"), -1, String::new()));
+        }
+    }
+    // ---- metinler: önce dikkat çekenler
+    let mut notable: Vec<(String, String)> = Vec::new();
+    let mut rest: Vec<String> = Vec::new();
+    for s in &strs {
+        if java_strs.iter().any(|(j, ..)| j == s) {
+            continue;
+        }
+        let term = cheat_term_note(s);
+        if !term.is_empty() {
+            notable.push((s.clone(), term));
+        } else if let Some(n) = notable_string(s) {
+            notable.push((s.clone(), n.into()));
+        } else {
+            rest.push(s.clone());
+        }
+    }
+    if !notable.is_empty() {
+        lines.push((String::new(), -1, String::new()));
+        lines.push(("// DİKKAT ÇEKEN METİNLER".into(), -2, String::new()));
+        for (s, n) in &notable {
+            lines.push((format!("    {s}"), 0, n.clone()));
         }
     }
     lines.push((String::new(), -1, String::new()));
-    lines.push(("// İÇİNDEKİ METİNLER (strings)".into(), -2, String::new()));
-    for s in strings_of(bytes, 6, 20_000) {
-        let note = cheat_term_note(&s);
-        let base = if note.is_empty() { -1 } else { 0 };
-        lines.push((format!("    {s}"), base, note));
+    lines.push(("// DİĞER METİNLER (strings)".into(), -2, String::new()));
+    for s in rest {
+        lines.push((format!("    {s}"), -1, String::new()));
     }
+    v.role = if pe.is_dll {
+        "Windows DLL'i: tek başına çalışmaz, başka bir programın (ör. Minecraft) içine yüklenir. En üstteki ÖZET, içe aktardığı fonksiyonlara göre ne yapabileceğini anlatır; hepsi bilgidir, karar değildir.".into()
+    } else {
+        "Windows programı (exe). En üstteki ÖZET, içe aktardığı fonksiyonlara göre ne yapabileceğini anlatır; hepsi bilgidir, karar değildir.".into()
+    };
     for (no, (text, base, note)) in lines.into_iter().enumerate() {
         let low = text.to_lowercase();
         let ms: Vec<usize> = v
@@ -1731,6 +2600,7 @@ fn pe_view(bytes: &[u8], v: &mut View) {
             .unwrap_or(if base >= 0 { base } else { -1 });
         let note = ms.first().map(|&i| short_label(&v.reasons[i].label)).unwrap_or(note);
         v.lines.push(VLine {
+            link: -1,
             no,
             text,
             kind: match base {
@@ -1763,6 +2633,77 @@ mod tests {
         let d = "@Inject(cancellable) -> Entity.getTargetingMargin [method_5871]  (mixin metodu: getPickRadius; sonucu değiştiriyor)";
         assert_eq!(mixin_method(d).as_deref(), Some("getPickRadius"));
         assert!(tokens_of(d).contains(&"gettargetingmargin".to_string()));
+    }
+
+    #[test]
+    fn pe_helpers() {
+        assert_eq!(
+            decode_jni("Java_ops_ec_base_Feature_onTick")
+                .as_ref()
+                .map(|(c, m)| (c.as_str(), m.as_str())),
+            Some(("ops.ec.base.Feature", "onTick"))
+        );
+        assert_eq!(
+            decode_jni("Java_a_b_1c_D_run__I")
+                .as_ref()
+                .map(|(c, m)| (c.as_str(), m.as_str())),
+            Some(("a.b_c.D", "run"))
+        );
+        assert!(decode_jni("JNI_OnLoad").is_none());
+        assert!(entropy(&[7u8; 1000]) < 0.01);
+        let rnd: Vec<u8> = (0..65536u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+            .collect();
+        assert!(entropy(&rnd) > 7.5);
+        assert!(java_string_note("net/minecraft/class_310").is_some());
+        assert!(java_string_note("method_1551").is_some());
+        assert!(java_string_note("method_").is_none());
+        assert!(java_string_note("hello world").is_none());
+        assert!(notable_string("https://example.com/x").is_some());
+        // sürüm bilgisi: VS_VERSIONINFO String yapısı (uzunluk, değer uzunluğu, tür, anahtar, hizalama, değer)
+        let mut b: Vec<u8> = vec![0u8; 10];
+        let st = b.len();
+        b.extend([0u8; 6]);
+        b.extend("ProductName".encode_utf16().flat_map(|c| c.to_le_bytes()));
+        b.extend([0, 0]);
+        while (b.len() - st) % 4 != 0 {
+            b.push(0);
+        }
+        b.extend("Prestige".encode_utf16().flat_map(|c| c.to_le_bytes()));
+        b.extend([0, 0]);
+        assert_eq!(version_info(&b), vec![("Ürün adı", "Prestige".to_string())]);
+        let mk = |p: &str| Entry {
+            rel: Vec::new(),
+            rel_sev: -1,
+            path: p.into(),
+            chain: Vec::new(),
+            name: p.into(),
+            cls: String::new(),
+            kind: EKind::Resource,
+            size: 0,
+            sev: -1,
+            marks: Vec::new(),
+        };
+        assert_eq!(category(&mk("fabric.mod.json")).0, 4);
+        assert_eq!(category(&mk("assets/x/icon.png")).0, 5);
+        assert_eq!(category(&mk("x.bin")).0, 6);
+        assert_eq!(
+            category(&Entry {
+                name: String::new(),
+                ..mk("a.dll")
+            })
+            .0,
+            0
+        );
+        assert_eq!(
+            member_after("invokevirtual   Helper.foo(int) : void", "Helper").as_deref(),
+            Some("foo()")
+        );
+        assert_eq!(
+            member_after("getstatic  ModSettings.aimRange : float", "ModSettings").as_deref(),
+            Some("aimRange")
+        );
+        assert_eq!(member_after("XHelper.foo()", "Helper"), None);
     }
 
     #[test]

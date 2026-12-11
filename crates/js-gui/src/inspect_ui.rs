@@ -12,7 +12,7 @@ use crate::widgets::{self, Kind};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{pos2, vec2, Align, Color32, FontId, Layout, Rect, RichText, Sense, Stroke, Ui};
 use js_core::disasm::LKind;
-use js_core::inspect::{sev_name, EKind, Inspect, Mark, View};
+use js_core::inspect::{category, sev_name, EKind, Inspect, Mark, View};
 use js_core::jar::ScanResult;
 use std::collections::{BTreeMap, HashSet};
 
@@ -26,6 +26,9 @@ pub fn sev_color(s: i8) -> Color32 {
     }
 }
 
+/// Bağlantı rengi: kendisinde kanıt olmayan ama işaretli sınıflarla birlikte çalışan kod.
+pub const LINK: Color32 = Color32::from_rgb(0xb4, 0x8c, 0xff);
+
 const GROUPS: [(i8, &str); 5] = [
     (3, "KESİN HİLE"),
     (2, "YASAKLI İŞLEV"),
@@ -36,6 +39,10 @@ const GROUPS: [(i8, &str); 5] = [
 
 enum Row {
     Head(i8, usize),
+    /// İşaretli sınıflarla bağlantılı (kendisinde kanıt yok) öğeler başlığı.
+    RelHead(usize),
+    /// Temiz öğelerde tür alt başlığı: (tür sırası, başlık, sayı, açık mı).
+    Sub(u8, &'static str, usize, bool),
     Item(usize),
 }
 
@@ -82,7 +89,7 @@ impl Dir {
             cur.files.push((parts[parts.len() - 1].to_string(), i));
         }
         // arşiv öğesi ile aynı adlı klasör birleşir: klasör satırı o öğeyi de açar
-        fn merge(d: &mut Dir) {
+        fn merge(d: &mut Dir, ins: &Inspect) {
             let names: Vec<String> = d.dirs.keys().cloned().collect();
             for n in names {
                 if let Some(pos) = d.files.iter().position(|(f, _)| *f == n) {
@@ -92,12 +99,14 @@ impl Dir {
                     }
                 }
             }
-            d.files.sort_by_key(|a| a.0.to_lowercase());
+            // klasörün dosyaları: önce sınıflar, sonra jar, dll, yapılandırma (JSON), resim / ses, diğer
+            d.files
+                .sort_by_key(|a| (category(&ins.entries[a.1]).0, a.0.to_lowercase()));
             for sub in d.dirs.values_mut() {
-                merge(sub);
+                merge(sub, ins);
             }
         }
-        merge(&mut root);
+        merge(&mut root, ins);
         root
     }
 }
@@ -145,6 +154,12 @@ pub struct InspectWin {
     /// Klasör ağacı seçili öğeye kaydırılsın mı.
     tree_scroll: bool,
     only_decoded: bool,
+    /// Temiz öğelerde kapalı tür alt başlıkları.
+    closed_cats: HashSet<u8>,
+    /// Seçili işaretli sınıfa bağlı (onu kullanan / onun kullandığı) öğeler.
+    back_links: Vec<usize>,
+    /// Satır açıklama panelini kullanıcı kapattı mı (yeni satır seçilince yeniden açılır).
+    hide_explain: bool,
 }
 
 impl InspectWin {
@@ -174,7 +189,12 @@ impl InspectWin {
             expanded: HashSet::new(),
             tree_scroll: true,
             only_decoded: false,
+            closed_cats: [5u8, 6].into_iter().collect(),
+            back_links: Vec::new(),
+            hide_explain: false,
         };
+        w.back_links = w.compute_back_links();
+        w.hide_explain = !w.view.reasons.is_empty();
         w.show_clean = true;
         w.auto_expand();
         w.jump_first_mark();
@@ -203,6 +223,25 @@ impl InspectWin {
     #[allow(dead_code)]
     pub fn set_only_decoded(&mut self, on: bool) {
         self.only_decoded = on;
+    }
+
+    /// Bir satıra gidip açıklamasını açar (önizleme / test kancası). `no` 0'dan başlar; None: ilk işaretli satır.
+    #[allow(dead_code)]
+    pub fn show_line(&mut self, no: Option<usize>) {
+        let no = no.or_else(|| self.marked_lines().first().copied());
+        if let Some(n) = no {
+            self.focus_line = Some(n);
+            self.scroll_to = Some(n);
+            self.hide_explain = false;
+        }
+    }
+
+    /// İlk bağlantılı (kanıtsız ama işaretli sınıfla çalışan) öğeyi seçer (önizleme / test kancası).
+    #[allow(dead_code)]
+    pub fn select_first_related(&mut self) {
+        if let Some(i) = self.ins.entries.iter().position(|e| e.sev < 0 && !e.rel.is_empty()) {
+            self.select(i);
+        }
     }
 
     /// Bir kanıtı seçip koddaki satırına gider (önizleme / test kancası).
@@ -297,6 +336,9 @@ impl InspectWin {
         }
         self.sel = i;
         self.view = self.ins.view(i);
+        self.back_links = self.compute_back_links();
+        // kanıtı olan öğede önce kanıt listesi; yalnız bağlantısı olanda doğrudan satır açıklaması
+        self.hide_explain = !self.view.reasons.is_empty();
         if let Some(p) = self.ins.entries.get(i).map(|e| e.path.clone()) {
             self.reveal(&p);
         }
@@ -309,14 +351,43 @@ impl InspectWin {
     }
 
     fn jump_first_mark(&mut self) {
-        if let Some(l) = self.view.lines.iter().position(|l| l.sev >= 1) {
+        let first = self.view.lines.iter().position(|l| l.sev >= 1).or_else(|| {
+            self.view
+                .lines
+                .iter()
+                .position(|l| l.link >= 0 && l.kind != LKind::Header)
+        });
+        if let Some(l) = first {
             self.focus_line = Some(l);
             self.scroll_to = Some(l);
         }
     }
 
+    /// Kanıt satırları ve bağlantı satırları (Önceki / Sonraki bunlarda gezer).
     fn marked_lines(&self) -> Vec<usize> {
-        self.view.lines.iter().filter(|l| l.sev >= 0).map(|l| l.no).collect()
+        self.view
+            .lines
+            .iter()
+            .filter(|l| l.sev >= 0 || l.link >= 0)
+            .map(|l| l.no)
+            .collect()
+    }
+
+    /// Seçili öğeye bağlı öğeler (seçili öğe işaretli bir sınıfsa).
+    fn compute_back_links(&self) -> Vec<usize> {
+        let Some(e) = self.ins.entries.get(self.sel) else {
+            return Vec::new();
+        };
+        if e.sev < 1 {
+            return Vec::new();
+        }
+        self.ins
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| x.rel.iter().any(|r| r.to_path == e.path))
+            .map(|(i, _)| i)
+            .collect()
     }
 
     fn step_mark(&mut self, fwd: bool) {
@@ -336,6 +407,7 @@ impl InspectWin {
         };
         self.focus_line = Some(next);
         self.scroll_to = Some(next);
+        self.hide_explain = false;
     }
 
     fn find_code(&mut self) {
@@ -421,6 +493,15 @@ impl InspectWin {
                 legend(ui);
                 ui.add_space(10.0);
                 let c = self.ins.counts();
+                let nrel = self
+                    .ins
+                    .entries
+                    .iter()
+                    .filter(|e| e.sev < 0 && !e.rel.is_empty())
+                    .count();
+                if nrel > 0 {
+                    widgets::badge(ui, &format!("Bağlantılı: {nrel}"), LINK, theme::BG);
+                }
                 for (s, label) in [(0i8, "Bilgi"), (1, "Şüpheli"), (2, "Yasaklı"), (3, "Kesin")] {
                     let n = c[s as usize];
                     if n > 0 {
@@ -446,17 +527,25 @@ impl InspectWin {
             });
         });
         if !self.ins.file_marks.is_empty() {
-            ui.add_space(4.0);
-            widgets::card(8).show(ui, |ui| {
-                widgets::section_label(ui, "DOSYANIN GENELİNE AİT KANITLAR");
-                for m in self.ins.file_marks.iter().take(6) {
-                    ui.horizontal_wrapped(|ui| {
-                        widgets::badge(ui, sev_name(m.sev), sev_color(m.sev), theme::SURFACE);
-                        ui.label(RichText::new(&m.label).font(sb(13.0)).color(theme::TEXT));
-                        if !m.detail.is_empty() {
-                            ui.label(RichText::new(&m.detail).monospace().size(12.0).color(theme::MUTED));
-                        }
-                    });
+            // dosya geneli kanıtlar tek satırda (kod alanına yer kalsın); ayrıntı üzerine gelince
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new("Dosyanın geneli:").size(12.0).color(theme::FAINT));
+                for m in self.ins.file_marks.iter().take(3) {
+                    widgets::badge(ui, sev_name(m.sev), sev_color(m.sev), theme::SURFACE);
+                    let r = ui.label(RichText::new(&m.label).font(sb(12.5)).color(theme::TEXT));
+                    if !m.detail.is_empty() || !m.summary.is_empty() {
+                        r.on_hover_text(format!("{}\n{}", m.summary, m.detail));
+                    }
+                    ui.add_space(6.0);
+                }
+                if self.ins.file_marks.len() > 3 {
+                    ui.label(
+                        RichText::new(format!("+{}", self.ins.file_marks.len() - 3))
+                            .size(12.0)
+                            .color(theme::FAINT),
+                    );
                 }
             });
         }
@@ -464,25 +553,58 @@ impl InspectWin {
 
     fn rows(&self) -> Vec<Row> {
         let q = self.query.to_lowercase();
+        let want = |i: usize| q.is_empty() || self.ins.entries[i].path.to_lowercase().contains(&q);
         let mut out = Vec::new();
-        for (s, _) in GROUPS {
-            let items: Vec<usize> = self
-                .ins
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| e.sev == s && (q.is_empty() || e.path.to_lowercase().contains(&q)))
-                .map(|(i, _)| i)
+        // işaretli öğeler: önem gruplarına göre (sıralama çekirdekte: tür, kanıt sayısı, yol)
+        for (s, _) in GROUPS.iter().filter(|g| g.0 >= 0) {
+            let items: Vec<usize> = (0..self.ins.entries.len())
+                .filter(|&i| self.ins.entries[i].sev == *s && want(i))
                 .collect();
-            if items.is_empty() {
-                continue;
+            if !items.is_empty() {
+                out.push(Row::Head(*s, items.len()));
+                out.extend(items.into_iter().map(Row::Item));
             }
-            let only_group = out.is_empty();
-            out.push(Row::Head(s, items.len()));
-            if s < 0 && !self.show_clean && q.is_empty() && !only_group {
-                continue;
+        }
+        // kendisinde kanıt olmayan ama işaretli sınıflarla birlikte çalışanlar
+        let rel: Vec<usize> = (0..self.ins.entries.len())
+            .filter(|&i| {
+                let e = &self.ins.entries[i];
+                e.sev < 0 && !e.rel.is_empty() && want(i)
+            })
+            .collect();
+        if !rel.is_empty() {
+            out.push(Row::RelHead(rel.len()));
+            out.extend(rel.into_iter().map(Row::Item));
+        }
+        // temiz öğeler: türe göre alt başlıklar (sınıflar, iç jar'lar, DLL'ler, yapılandırma, resim/ses, diğer)
+        let clean: Vec<usize> = (0..self.ins.entries.len())
+            .filter(|&i| {
+                let e = &self.ins.entries[i];
+                e.sev < 0 && e.rel.is_empty() && want(i)
+            })
+            .collect();
+        if clean.is_empty() {
+            return out;
+        }
+        let only = out.is_empty();
+        out.push(Row::Head(-1, clean.len()));
+        if !self.show_clean && q.is_empty() && !only {
+            return out;
+        }
+        let mut cats: BTreeMap<u8, (&'static str, Vec<usize>)> = BTreeMap::new();
+        for i in clean {
+            let (k, label) = category(&self.ins.entries[i]);
+            cats.entry(k).or_insert((label, Vec::new())).1.push(i);
+        }
+        let many = cats.len() > 1;
+        for (k, (label, items)) in cats {
+            let open = !q.is_empty() || !self.closed_cats.contains(&k) || !many;
+            if many {
+                out.push(Row::Sub(k, label, items.len(), open));
             }
-            out.extend(items.into_iter().map(Row::Item));
+            if open {
+                out.extend(items.into_iter().map(Row::Item));
+            }
         }
         out
     }
@@ -508,6 +630,7 @@ impl InspectWin {
         let rh = 38.0;
         let mut clicked: Option<usize> = None;
         let mut toggle_clean = false;
+        let mut toggle_cat: Option<u8> = None;
         ui.spacing_mut().item_spacing.y = 0.0;
         egui::ScrollArea::vertical()
             .id_salt("insp_tree")
@@ -543,10 +666,52 @@ impl InspectWin {
                                 }
                             }
                         }
+                        Row::RelHead(n) => {
+                            p.circle_filled(pos2(rect.left() + 8.0, rect.center().y + 4.0), 4.0, LINK);
+                            p.text(
+                                pos2(rect.left() + 18.0, rect.center().y + 4.0),
+                                egui::Align2::LEFT_CENTER,
+                                format!("BAĞLANTILI SINIFLAR  ·  {n}"),
+                                sb(11.5),
+                                LINK,
+                            );
+                            resp.on_hover_text(
+                                "Kendisinde kanıt yok; ama işaretli (hile / yasaklı) sınıfları kullanıyor ya da onların kodu bunları kullanıyor.",
+                            );
+                        }
+                        Row::Sub(k, label, n, open) => {
+                            if resp.hovered() {
+                                p.rect_filled(rect.shrink2(vec2(0.0, 2.0)), 6.0, theme::HOVER_ROW);
+                            }
+                            p.text(
+                                pos2(rect.left() + 10.0, rect.center().y + 2.0),
+                                egui::Align2::LEFT_CENTER,
+                                if *open { "▾" } else { "▸" },
+                                FontId::proportional(12.0),
+                                theme::MUTED,
+                            );
+                            p.text(
+                                pos2(rect.left() + 26.0, rect.center().y + 2.0),
+                                egui::Align2::LEFT_CENTER,
+                                format!("{label}  ({n})"),
+                                sb(12.0),
+                                theme::SUB,
+                            );
+                            if resp.clicked() {
+                                toggle_cat = Some(*k);
+                            }
+                        }
                         Row::Item(i) => {
                             let e = &self.ins.entries[*i];
                             let sel = *i == self.sel;
-                            let c = sev_color(e.sev);
+                            let related = e.sev < 0 && !e.rel.is_empty();
+                            let c = if e.sev >= 0 {
+                                sev_color(e.sev)
+                            } else if related {
+                                LINK
+                            } else {
+                                theme::FAINT
+                            };
                             let bg = if sel {
                                 theme::SELECT
                             } else if resp.hovered() {
@@ -555,7 +720,7 @@ impl InspectWin {
                                 Color32::TRANSPARENT
                             };
                             p.rect_filled(rect.shrink2(vec2(0.0, 1.0)), 6.0, bg);
-                            if e.sev >= 0 {
+                            if e.sev >= 0 || related {
                                 p.rect_filled(
                                     Rect::from_min_size(
                                         pos2(rect.left() + 2.0, rect.top() + 6.0),
@@ -575,19 +740,42 @@ impl InspectWin {
                                 EKind::Native => "  [dll/exe]",
                                 EKind::Resource => "",
                             };
-                            let w = rect.width() - 52.0;
-                            widgets::text_at(
+                            let badge_w = if e.marks.is_empty() && !related { 6.0 } else { 40.0 };
+                            let w = rect.width() - 14.0 - badge_w;
+                            // satır 1: dosya adı + (soluk) paketi
+                            let used = widgets::text_at(
                                 ui,
                                 rect.left() + 12.0,
                                 rect.top() + 12.0,
                                 w,
                                 &format!("{file}{kind}"),
                                 FontId::proportional(13.0),
-                                if e.sev >= 0 { theme::TEXT } else { theme::SUB },
+                                if e.sev >= 0 || related { theme::TEXT } else { theme::SUB },
                             );
-                            let sub = match e.marks.first() {
-                                Some(m) => short(&m.label),
-                                None => dir.replace('/', "."),
+                            let pkg = dir.replace("!/", " › ").replace('/', ".");
+                            if !pkg.is_empty() && used + 40.0 < w {
+                                widgets::text_at(
+                                    ui,
+                                    rect.left() + 12.0 + used + 8.0,
+                                    rect.top() + 12.0,
+                                    w - used - 8.0,
+                                    &pkg,
+                                    FontId::proportional(11.0),
+                                    theme::FAINT,
+                                );
+                            }
+                            // satır 2: bulgu / bağlantı / tür ve boyut
+                            let sub = if let Some(m) = e.marks.first() {
+                                short(&m.label)
+                            } else if related {
+                                let r = &e.rel[0];
+                                if r.uses {
+                                    format!("↔ {} sınıfını kullanıyor · {}", r.to_name, short(&r.finding))
+                                } else {
+                                    format!("↔ {} sınıfının hile kodu bunu kullanıyor", r.to_name)
+                                }
+                            } else {
+                                js_core::inspect::human_size(e.size)
                             };
                             widgets::text_at(
                                 ui,
@@ -598,12 +786,15 @@ impl InspectWin {
                                 FontId::proportional(11.5),
                                 if e.sev >= 0 {
                                     mix(c, theme::SUB, 0.25)
+                                } else if related {
+                                    mix(LINK, theme::SUB, 0.3)
                                 } else {
                                     theme::FAINT
                                 },
                             );
-                            if !e.marks.is_empty() {
-                                let t = e.marks.len().to_string();
+                            let count = if !e.marks.is_empty() { e.marks.len() } else { e.rel.len() };
+                            if count > 0 && (e.sev >= 0 || related) {
+                                let t = count.to_string();
                                 let g = ui.painter().layout_no_wrap(t, FontId::proportional(11.0), c);
                                 let br = Rect::from_center_size(
                                     pos2(rect.right() - 18.0, rect.center().y),
@@ -622,6 +813,11 @@ impl InspectWin {
             });
         if toggle_clean {
             self.show_clean = !self.show_clean;
+        }
+        if let Some(k) = toggle_cat {
+            if !self.closed_cats.remove(&k) {
+                self.closed_cats.insert(k);
+            }
         }
         if let Some(i) = clicked {
             self.select(i);
@@ -733,7 +929,8 @@ impl InspectWin {
                     }
                     TRow::File { name, idx, .. } => {
                         let e = &self.ins.entries[*idx];
-                        let c = sev_color(e.sev);
+                        let related = e.sev < 0 && !e.rel.is_empty();
+                        let c = if related { LINK } else { sev_color(e.sev) };
                         let (tag, tc) = match e.kind {
                             EKind::Class => ("C", Color32::from_rgb(0x7a, 0xa3, 0xff)),
                             EKind::Archive => ("J", Color32::from_rgb(0xe8, 0xc0, 0x7a)),
@@ -756,7 +953,7 @@ impl InspectWin {
                             FontId::monospace(9.5),
                             tc,
                         );
-                        if e.sev >= 0 {
+                        if e.sev >= 0 || related {
                             p.rect_filled(
                                 Rect::from_min_size(pos2(rect.left(), rect.top() + 4.0), vec2(3.0, rh - 8.0)),
                                 1.5,
@@ -770,7 +967,7 @@ impl InspectWin {
                             (rect.right() - x - 40.0).max(40.0),
                             name,
                             FontId::proportional(12.5),
-                            if e.sev >= 0 {
+                            if e.sev >= 0 || related {
                                 mix(c, theme::TEXT, 0.35)
                             } else {
                                 theme::TEXT
@@ -803,6 +1000,8 @@ impl InspectWin {
             Some(e) => e.clone(),
             None => return,
         };
+        let mut open_path: Option<String> = None;
+        let mut open_idx: Option<usize> = None;
         // --- öğe kartı: ne olduğu
         widgets::card(8).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -833,28 +1032,298 @@ impl InspectWin {
             if !self.view.role.is_empty() {
                 ui.add(egui::Label::new(RichText::new(&self.view.role).size(12.5).color(theme::SUB)).wrap());
             }
+            // bağlantılar: bu sınıf hangi işaretli sınıfla birlikte çalışıyor
+            for r in self.view.links.iter().take(2) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new("↔").size(12.5).color(LINK));
+                    ui.label(
+                        RichText::new(r.sentence())
+                            .size(12.5)
+                            .color(mix(LINK, theme::TEXT, 0.45)),
+                    );
+                    if ui
+                        .link(
+                            RichText::new(format!("{} aç →", r.to_name))
+                                .size(12.0)
+                                .color(theme::ACCENT_HI),
+                        )
+                        .clicked()
+                    {
+                        open_path = Some(r.to_path.clone());
+                    }
+                });
+            }
+            if self.view.links.len() > 2 {
+                ui.label(
+                    RichText::new(format!("(+{} bağlantı daha)", self.view.links.len() - 2))
+                        .size(11.5)
+                        .color(theme::FAINT),
+                );
+            }
+            if !self.back_links.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        RichText::new(format!(
+                            "↔ Bu sınıfla birlikte çalışan {} sınıf (listede BAĞLANTILI SINIFLAR):",
+                            self.back_links.len()
+                        ))
+                        .size(12.0)
+                        .color(LINK),
+                    );
+                    for &i in self.back_links.iter().take(8) {
+                        let n = self.ins.entries[i].path.rsplit('/').next().unwrap_or("").to_string();
+                        if ui.link(RichText::new(n).size(12.0).color(theme::ACCENT_HI)).clicked() {
+                            open_idx = Some(i);
+                        }
+                    }
+                    if self.back_links.len() > 8 {
+                        ui.label(
+                            RichText::new(format!("+{}", self.back_links.len() - 8))
+                                .size(11.5)
+                                .color(theme::FAINT),
+                        );
+                    }
+                });
+            }
             if !self.view.error.is_empty() {
                 ui.colored_label(theme::WARN, &self.view.error);
             }
         });
         ui.add_space(6.0);
         // --- neden işaretlendi
-        if !self.view.reasons.is_empty() {
-            let h = (ui.available_height() * 0.30).clamp(100.0, 250.0);
+        // aynı kartta ya kanıt listesi ya da seçili satırın açıklaması gösterilir (kod alanı küçülmesin)
+        let explain_on = self.explain_active();
+        if !self.view.reasons.is_empty() || explain_on {
+            let h = (ui.available_height() * 0.26).clamp(90.0, 220.0);
+            let mut back = false;
             widgets::card(10).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                widgets::section_label(ui, "NEDEN İŞARETLENDİ  —  bir kanıta tıklayınca koddaki satırına gider");
-                egui::ScrollArea::vertical()
-                    .id_salt(("reasons", self.sel))
-                    .max_height(h)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| self.reasons(ui));
+                if explain_on {
+                    ui.horizontal(|ui| {
+                        widgets::section_label(ui, "SEÇİLİ SATIRIN AÇIKLAMASI");
+                        if !self.view.reasons.is_empty() {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .link(RichText::new("← Tüm kanıtlar").size(12.0).color(theme::ACCENT_HI))
+                                    .clicked()
+                                {
+                                    back = true;
+                                }
+                            });
+                        }
+                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt(("explain", self.sel))
+                        .max_height(h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| self.explain(ui));
+                } else {
+                    widgets::section_label(
+                        ui,
+                        "NEDEN İŞARETLENDİ  —  bir kanıta tıklayınca koddaki satırına gider; koddaki renkli satıra tıklayınca açıklaması açılır",
+                    );
+                    egui::ScrollArea::vertical()
+                        .id_salt(("reasons", self.sel))
+                        .max_height(h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| self.reasons(ui));
+                }
             });
+            if back {
+                self.hide_explain = true;
+            }
             ui.add_space(6.0);
         }
         self.toolbar(ui);
         ui.add_space(4.0);
         self.code(ui);
+        if let Some(p) = open_path {
+            if let Some(i) = self.ins.entries.iter().position(|x| x.path == p) {
+                self.select(i);
+            }
+        } else if let Some(i) = open_idx {
+            self.select(i);
+        }
+    }
+
+    /// Seçili bir kanıt / bağlantı satırı var ve açıklaması gösterilecek mi.
+    fn explain_active(&self) -> bool {
+        !self.hide_explain
+            && self
+                .focus_line
+                .and_then(|no| self.view.lines.get(no))
+                .is_some_and(|l| !l.marks.is_empty() || l.link >= 0)
+    }
+
+    /// Seçili satırın açıklaması: bulgu, bu satır ne yapıyor, neden önemli, aynı bulgunun diğer satırları.
+    fn explain(&mut self, ui: &mut Ui) {
+        let Some(no) = self.focus_line else { return };
+        let Some(l) = self.view.lines.get(no) else { return };
+        if l.marks.is_empty() && l.link < 0 {
+            return;
+        }
+        let mut goto: Option<usize> = None;
+        let mut open_path: Option<String> = None;
+        let mut close = false;
+        let (c, badge) = if !l.marks.is_empty() {
+            (sev_color(l.sev.max(0)), sev_name(l.sev.max(0)).to_string())
+        } else {
+            (LINK, "BAĞLANTI".to_string())
+        };
+        {
+            {
+                {
+                    {
+                        if !l.marks.is_empty() {
+                            let mi = self
+                                .sel_reason
+                                .filter(|r| l.marks.contains(r))
+                                .or_else(|| l.marks.iter().copied().max_by_key(|&i| self.view.reasons[i].sev))
+                                .unwrap_or(l.marks[0]);
+                            let m: &Mark = &self.view.reasons[mi];
+                            ui.horizontal(|ui| {
+                                widgets::badge(ui, &badge, c, theme::SURFACE);
+                                ui.label(
+                                    RichText::new(format!("Satır {}", no + 1))
+                                        .size(12.0)
+                                        .color(theme::FAINT),
+                                );
+                                ui.label(RichText::new(&m.label).font(sb(13.5)).color(theme::TEXT));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("✕").on_hover_text("Açıklamayı gizle").clicked() {
+                                        close = true;
+                                    }
+                                });
+                            });
+                            let what = if !m.concept_tr.is_empty() {
+                                m.concept_tr.clone()
+                            } else {
+                                format!("{}: {}", js_core::concepts::kind_plain(&m.kind), m.detail)
+                            };
+                            exp_row(ui, "Bu satır ne yapıyor", &what, theme::TEXT);
+                            if !m.summary.is_empty() {
+                                exp_row(ui, "Bulgu ne demek", &m.summary, theme::SUB);
+                            }
+                            let wh = if m.method.is_empty() {
+                                "sınıfın geneli".to_string()
+                            } else {
+                                format!("{}() metodu", m.method)
+                            };
+                            exp_row(ui, "Kanıtın yeri", &format!("{wh} · {}", m.detail), theme::SUB);
+                            if l.marks.len() > 1 {
+                                let others: Vec<String> = l
+                                    .marks
+                                    .iter()
+                                    .filter(|&&i| i != mi)
+                                    .map(|&i| short(&self.view.reasons[i].label))
+                                    .collect::<Vec<_>>();
+                                let mut uniq: Vec<String> = Vec::new();
+                                for o in others {
+                                    if !uniq.contains(&o) {
+                                        uniq.push(o);
+                                    }
+                                }
+                                if !uniq.is_empty() {
+                                    exp_row(ui, "Bu satırdaki diğer kanıtlar", &uniq.join(", "), theme::SUB);
+                                }
+                            }
+                            // aynı bulgunun koddaki diğer satırları
+                            let same: Vec<usize> = self
+                                .view
+                                .lines
+                                .iter()
+                                .filter(|x| {
+                                    x.no != no && x.marks.iter().any(|&i| self.view.reasons[i].label == m.label)
+                                })
+                                .map(|x| x.no)
+                                .collect();
+                            if !same.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(
+                                        RichText::new("Aynı bulgunun diğer satırları:")
+                                            .size(12.0)
+                                            .color(theme::FAINT),
+                                    );
+                                    for &x in same.iter().take(16) {
+                                        if ui
+                                            .link(RichText::new((x + 1).to_string()).size(12.0).color(theme::ACCENT_HI))
+                                            .clicked()
+                                        {
+                                            goto = Some(x);
+                                        }
+                                    }
+                                    if same.len() > 16 {
+                                        ui.label(
+                                            RichText::new(format!("+{}", same.len() - 16))
+                                                .size(11.5)
+                                                .color(theme::FAINT),
+                                        );
+                                    }
+                                });
+                            }
+                        } else {
+                            ui.horizontal(|ui| {
+                                widgets::badge(ui, &badge, c, theme::SURFACE);
+                                ui.label(
+                                    RichText::new(format!("Satır {}", no + 1))
+                                        .size(12.0)
+                                        .color(theme::FAINT),
+                                );
+                                ui.label(
+                                    RichText::new("İşaretli kodla birlikte çalışan satır")
+                                        .font(sb(13.5))
+                                        .color(theme::TEXT),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("✕").on_hover_text("Açıklamayı gizle").clicked() {
+                                        close = true;
+                                    }
+                                });
+                            });
+                            exp_row(ui, "Bu satır", &l.note, theme::TEXT);
+                            exp_row(
+                                ui,
+                                "Ne demek",
+                                "Bu satırda kendi başına kanıt yok. Ama işaretli (hile / yasaklı) bir sınıfla birlikte çalışıyor: \
+                                 hilenin çalışması için gereken parçalardan biri olabilir. Karar, bağlı sınıfın kanıtına göre verilir.",
+                                theme::SUB,
+                            );
+                            for r in self.view.links.iter().take(3) {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(RichText::new(r.sentence()).size(12.0).color(theme::SUB));
+                                    if ui
+                                        .link(
+                                            RichText::new(format!("{} aç →", r.to_name))
+                                                .size(12.0)
+                                                .color(theme::ACCENT_HI),
+                                        )
+                                        .clicked()
+                                    {
+                                        open_path = Some(r.to_path.clone());
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if close {
+            self.hide_explain = true;
+        }
+        if let Some(x) = goto {
+            self.focus_line = Some(x);
+            self.scroll_to = Some(x);
+        }
+        if let Some(p) = open_path {
+            if let Some(i) = self.ins.entries.iter().position(|x| x.path == p) {
+                self.select(i);
+            }
+        }
     }
 
     fn toolbar(&mut self, ui: &mut Ui) {
@@ -1022,7 +1491,7 @@ impl InspectWin {
             self.view
                 .lines
                 .iter()
-                .filter(|l| l.sev >= 0 || matches!(l.kind, LKind::Method | LKind::Header))
+                .filter(|l| l.sev >= 0 || l.link >= 0 || matches!(l.kind, LKind::Method | LKind::Header))
                 .map(|l| l.no)
                 .collect()
         } else {
@@ -1084,9 +1553,11 @@ impl InspectWin {
                     Some(m) => short(&m.label),
                     None => l.note.clone(),
                 };
+                let linked = l.sev < 0 && l.link >= 0;
+                let note_c = if linked { LINK } else { sev_color(l.sev) };
                 let note_g = (!note.is_empty()).then(|| {
                     ui.painter()
-                        .layout_no_wrap(format!("◀ {note}"), FontId::proportional(12.0), sev_color(l.sev))
+                        .layout_no_wrap(format!("◀ {note}"), FontId::proportional(12.0), note_c)
                 });
                 let full_w = gutter + 10.0 + g.size().x + note_g.as_ref().map_or(0.0, |n| n.size().x + 24.0);
                 let (rect, resp) = ui.allocate_exact_size(vec2(code_w.max(full_w), rh), Sense::click());
@@ -1102,6 +1573,19 @@ impl InspectWin {
                         0.0,
                         c,
                     );
+                } else if linked {
+                    let a = if is_focus { 0.24 } else { 0.09 };
+                    p.rect_filled(rect, 0.0, mix(theme::CONTENT, LINK, a));
+                    // bağlantı satırı: kesik şerit (kanıttan ayırt edilsin)
+                    let mut y = rect.top();
+                    while y < rect.bottom() {
+                        p.rect_filled(
+                            Rect::from_min_size(pos2(rect.left() + gutter, y), vec2(3.0, 5.0)),
+                            0.0,
+                            LINK,
+                        );
+                        y += 8.0;
+                    }
                 } else if is_focus {
                     p.rect_filled(rect, 0.0, theme::SELECT);
                 } else if resp.hovered() {
@@ -1112,13 +1596,19 @@ impl InspectWin {
                     egui::Align2::RIGHT_CENTER,
                     (no + 1).to_string(),
                     FontId::monospace(11.0),
-                    if l.sev >= 0 { c } else { theme::FAINT },
+                    if l.sev >= 0 {
+                        c
+                    } else if linked {
+                        LINK
+                    } else {
+                        theme::FAINT
+                    },
                 );
                 let tx = rect.left() + gutter + 10.0;
                 let gw = g.size().x;
                 p.galley(pos2(tx, rect.center().y - g.size().y / 2.0), g, tcol);
                 if let Some(ng) = note_g {
-                    p.galley(pos2(tx + gw + 24.0, rect.center().y - ng.size().y / 2.0), ng, c);
+                    p.galley(pos2(tx + gw + 24.0, rect.center().y - ng.size().y / 2.0), ng, note_c);
                 }
                 if resp.clicked() {
                     clicked_line = Some(no);
@@ -1138,12 +1628,13 @@ impl InspectWin {
         p.rect_filled(map_rect, 4.0, theme::SURFACE);
         let n = shown.len().max(1) as f32;
         for (row, &no) in shown.iter().enumerate() {
-            if self.view.lines[no].sev >= 0 {
+            let ln = &self.view.lines[no];
+            if ln.sev >= 0 || ln.link >= 0 {
                 let y = map_rect.top() + (row as f32 / n) * map_rect.height();
                 p.rect_filled(
                     Rect::from_min_size(pos2(map_rect.left() + 2.0, y), vec2(map_w - 4.0, 3.0)),
                     1.0,
-                    sev_color(self.view.lines[no].sev),
+                    if ln.sev >= 0 { sev_color(ln.sev) } else { LINK },
                 );
             }
         }
@@ -1159,11 +1650,24 @@ impl InspectWin {
         }
         mresp.on_hover_text("İşaret haritası: renkli çizgiler kanıt satırlarıdır, tıklayınca oraya gider");
         if let Some(no) = clicked_line {
+            self.hide_explain = false;
             self.focus_line = Some(no);
             self.sel_reason = self.view.lines[no].marks.first().copied();
             self.reason_scroll = self.sel_reason.is_some();
         }
     }
+}
+
+/// Açıklama panelinde "Başlık: metin" satırı (metin sarar).
+fn exp_row(ui: &mut Ui, k: &str, v: &str, c: Color32) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.add_sized(
+            vec2(150.0, 16.0),
+            egui::Label::new(RichText::new(format!("{k}:")).size(12.0).color(theme::FAINT)),
+        );
+        ui.add(egui::Label::new(RichText::new(v).size(12.5).color(c)).wrap());
+    });
 }
 
 fn short(l: &str) -> String {
@@ -1192,6 +1696,9 @@ fn text_color(k: LKind, sev: i8) -> Color32 {
 
 /// Renk açıklaması (sağdan sola düzende çağrılır).
 fn legend(ui: &mut Ui) {
+    ui.label(RichText::new("bağlantı").size(11.5).color(theme::FAINT));
+    let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+    ui.painter().rect_filled(r, 2.0, LINK);
     for (s, t) in [(0i8, "bilgi"), (1, "şüpheli"), (2, "yasaklı"), (3, "kesin")] {
         ui.label(RichText::new(t).size(11.5).color(theme::FAINT));
         let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
