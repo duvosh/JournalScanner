@@ -350,6 +350,9 @@ impl App {
                 data += "\n";
             }
             for h in &self.browser.hits {
+                if h.tag == 't' {
+                    continue; // işaretsiz indirme / site: yalnızca ekranda, rapora yazılmaz
+                }
                 data += "\n";
                 for l in js_core::browser::browser_hit_lines(h) {
                     data += &l;

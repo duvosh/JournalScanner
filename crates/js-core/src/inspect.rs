@@ -2323,6 +2323,56 @@ fn pe_view(bytes: &[u8], v: &mut View) {
         .collect();
 
     let mut lines: Vec<(String, i8, String)> = Vec::new();
+    // ---- isimden bağımsız işlev / yapı analizi (js-native)
+    if bytes.len() <= (64 << 20) && crate::native::prefilter(bytes) {
+        let a = crate::native::analyze(bytes);
+        if !a.nb_notes.is_empty() || !a.sem_notes.is_empty() {
+            let sev: i8 = if a.nb_level >= 3 {
+                3
+            } else if a.nb_level == 2 {
+                1
+            } else {
+                0
+            };
+            lines.push((
+                format!(
+                    "// İŞLEV / YAPI ANALİZİ (isimlerden bağımsız)  —  {}",
+                    js_native::score::verdict_name(a.verdict)
+                ),
+                -2,
+                String::new(),
+            ));
+            if a.nb_level >= 2 {
+                lines.push((format!("  KARAR: {}", a.nb_why), sev, a.vreason.clone()));
+            }
+            for n in &a.nb_notes {
+                let t = n.trim_start();
+                let main = !t.starts_with('-');
+                lines.push((
+                    format!("  {}", n),
+                    if main { sev } else { sev.clamp(0, 1) },
+                    if main {
+                        "Dosyanın adı / modül adları ne olursa olsun bu yapı değişmez: kontrol işlevine bakılarak yapıldı.".into()
+                    } else {
+                        String::new()
+                    },
+                ));
+            }
+            if !a.sem_notes.is_empty() {
+                lines.push((
+                    format!("  Menü / ayar yazılarının anlattığı işlevler ({} savaş işlevi):", a.sem_classes),
+                    if a.sem_classes >= 3 { sev.max(1) } else { 0 },
+                    "Modül adları değiştirilse bile ayar yazıları (\"Reaction (ms)\", \"Skip teammates\" ...) işlevi ele verir.".into(),
+                ));
+                for n in &a.sem_notes {
+                    lines.push((format!("    - {}", n), 0, String::new()));
+                }
+            }
+            lines.push((String::new(), -1, String::new()));
+            v.facts
+                .push(("Yerel analiz".into(), js_native::score::verdict_name(a.verdict).into()));
+        }
+    }
     // ---- özet: bu dosya ne yapabilir
     lines.push((
         "// ÖZET: BU DOSYA NE YAPABİLİR (içe aktardığı fonksiyonlardan; tek başına karar değildir)".into(),

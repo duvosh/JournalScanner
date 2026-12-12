@@ -48,6 +48,9 @@ pub struct ScanRes {
     pub bytes: u64,
     pub strings: u64,
     pub dict_found: BTreeMap<String, (i32, u64)>,
+    /// Bellekte bulunan Java sınıf baytları (dosyasız / uzaktan yüklenmiş sınıflar dahil).
+    pub jacc: crate::jbytecode::JavaAcc,
+    pub jcls: Vec<(String, u64, usize)>,
 }
 
 pub fn hit_is_ident(s: &[u8], st: usize, en: usize) -> bool {
@@ -213,6 +216,29 @@ pub fn process_chunk(
         }
         i += 1;
     }
+    // Java sınıf dosyası baytları (CAFEBABE): sınıf diskten değil internetten / bir
+    // webhook'tan alınıp doğrudan tanımlansa bile tanımlanırken baytları bellekte durur.
+    let mut i = from;
+    while i < to && i + 64 < n && r.jcls.len() < 40000 {
+        let Some(off) = memchr::memmem::find(&b[i..to.min(n)], b"\xCA\xFE\xBA\xBE") else {
+            break;
+        };
+        i += off;
+        let major = ((b[i + 6] as u16) << 8) | b[i + 7] as u16;
+        if (45..=75).contains(&major) {
+            if let Some(ci) = crate::classfile::parse_class(&b[i..]) {
+                let l = ci.length;
+                if l >= 64 && i + l <= n {
+                    if crate::jbytecode::java_add_class(&mut r.jacc, &b[i..i + l]) == 1 {
+                        r.jcls.push((ci.name.clone(), base_addr + i as u64, ri));
+                    }
+                    i += l;
+                    continue;
+                }
+            }
+        }
+        i += 4;
+    }
 }
 
 fn dump_bytes(dump_dir: &str, name: &str, d: &[u8]) {
@@ -243,6 +269,94 @@ struct Cl {
 }
 
 impl Ctx {
+    /// Bellekte bulunan Java sınıflarını (dosyası olsun olmasın) bayt kodu davranışından
+    /// değerlendirir. Sınıf/modül adları değişse de davranış (Minecraft API kullanımı) aynıdır.
+    fn mem_java_classes(&mut self, t: &Target, r: &ScanRes, span: &HashMap<u64, u64>, managed_span: u64) -> usize {
+        use crate::jbytecode::*;
+        if !r.jacc.any() {
+            return 0;
+        }
+        let mut jv = JavaProfile::default();
+        java_finish(&r.jacc, &BTreeMap::new(), &mut jv);
+        self.out(
+            &format!(
+                "  Bellekte {} Java sınıfı baytı bulundu ve davranışı incelendi ({} oyun dışı sınıf).",
+                r.jcls.len(),
+                r.jacc.third_total
+            ),
+            COL_DEF,
+        );
+        let mut n = 0usize;
+        for b in jv.beh.iter().filter(|b| b.sev >= 3 && !b.indirect) {
+            let hit = r.jcls.iter().find(|(nm, ..)| outer_name(nm) == b.cls || *nm == b.cls);
+            let Some((cname, addr, ri)) = hit.cloned() else {
+                continue;
+            };
+            let rg = t.regs[ri];
+            let managed = span.get(&rg.alloc_base).copied().unwrap_or(0) >= managed_span;
+            let vo = if managed { Verdict::Suspect } else { Verdict::Confirmed };
+            let mut f = Finding {
+                kinds: vec!["BELLEKTE HİLE SINIFI (Java bayt kodu davranışı)".to_string()],
+                path: String::new(),
+                an: None,
+                notes: Vec::new(),
+                remnants: Vec::new(),
+                detail: Vec::new(),
+                loaded: false,
+                title: format!("Java sınıfı {} ({})", trunc(&cname, 80), addr_s(addr)),
+                v_override: Some(vo),
+                printed: false,
+                printed_v: -99,
+            };
+            f.detail
+                .push("  +--[ BELLEKTE HİLE SINIFI ]------------------------------------------".into());
+            f.detail.push(format!("  | Sınıf     : {}", cname));
+            f.detail.push(format!("  | İşlev     : {}", b.module));
+            f.detail.push(format!("  | Kanıt     : {}", trunc(&b.why, 200)));
+            f.detail
+                .push(format!("  | Adres     : {}   bölge: {}", addr_s(addr), reg_desc(&rg)));
+            f.detail.push(format!(
+                "  | Bellek    : {}",
+                if managed {
+                    "Java yığını (mod yükleyicisinin okuduğu sınıf baytları)"
+                } else {
+                    "yerli bellek: sınıf Java dışından (DLL / yükleyici) tanımlanmış - dosyasız / uzaktan yükleme izi"
+                }
+            ));
+            f.detail.push(
+                "  | Not       : Karar sınıf/modül ADINA değil, sınıfın Minecraft'ta ne yaptığına bakılarak verildi."
+                    .into(),
+            );
+            f.detail.push(
+                "  |             Mod Taraması bu sınıfı içeren bir dosya bulmadıysa sınıf diske hiç yazılmadan".into(),
+            );
+            f.detail
+                .push("  |             (VDS / webhook / internet üzerinden) belleğe yüklenmiştir.".into());
+            f.detail.push(format!(
+                "  | KARAR     : {}  --  bellekte hile davranışlı Java sınıfı ({})",
+                verdict_name(vo),
+                b.module
+            ));
+            f.detail
+                .push("  +----------------------------------------------------------------------".into());
+            self.findings.push(f);
+            self.out(
+                &format!(
+                    "  [!] BELLEKTE HİLE SINIFI {} -> {} : {}",
+                    cname,
+                    verdict_tag(vo),
+                    b.module
+                ),
+                if vo == Verdict::Confirmed { COL_RED } else { COL_YEL },
+            );
+            n += 1;
+            if n >= 12 {
+                break;
+            }
+        }
+        n
+    }
+
     fn scan_region(&mut self, t: &Target, ri: usize, r: &mut ScanRes, buf: &mut Vec<u8>, cx: &mut StrCtx) {
         let rg = t.regs[ri];
         const CHUNK: u64 = 4 << 20;
@@ -527,6 +641,7 @@ impl Ctx {
                 if sev == 3 { COL_RED } else { COL_YEL },
             );
         }
+        clusters += self.mem_java_classes(t, &r, &span, MANAGED_SPAN);
         if prose_hits != 0 {
             self.out(&format!("  [i] {} eşleşme cümle/sohbet metni içinde (\"... killaura ile banlandi\" gibi): hile kanıtı sayılmadı.", prose_hits), COL_GRY);
         }

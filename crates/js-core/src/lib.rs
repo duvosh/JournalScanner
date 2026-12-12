@@ -19,6 +19,7 @@ pub mod jvm;
 pub mod learn;
 pub mod locations;
 pub mod logs;
+pub mod native;
 pub mod plain;
 pub mod prefetch;
 pub mod procs;

@@ -18,6 +18,7 @@
 
 pub mod analysis;
 pub mod analyze;
+pub mod behave;
 pub mod classfile;
 pub mod hidden;
 pub mod jbytecode;

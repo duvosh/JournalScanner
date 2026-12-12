@@ -101,14 +101,21 @@ Sol menüden bir kategori seçin (örneğin **Mod Taraması**) ve sayfanın üst
 
 - **Mod Taraması:** Minecraft'ın `mods` klasörlerindeki dosyaları inceler. Prism, MultiMC, CurseForge, Modrinth, Lunar, Feather, Badlion gibi başlatıcıların klasörlerini kendisi bulur.
 - **Disk Taraması:** Bütün diskte gizlenmiş hile dosyası arar. Adı değiştirilmiş, arşivin (zip, rar, 7z...) içine konmuş ya da başka bir dosyanın içine gömülmüş olsa da bulur.
-- **Log Taraması:** Minecraft'ın son günlerdeki kayıt dosyalarına bakar. Hangi modlarla oynandığını oradan çıkarır.
+- **Log Taraması:** Minecraft'ın son günlerdeki kayıt dosyalarına bakar. Hangi modlarla oynandığını oradan çıkarır. Logdaki her mod kimliği için jar'ın nerede olduğunu bulur; oyunun klasöründe yoksa (silinmiş / taşınmış) cihazın geri kalanında (Masaüstü, İndirilenler, Belgeler, geçici klasör, başlatıcı klasörleri) **aynı kimlikli kopyaları** arar ve onların kodunu da tarar. Kopya hile / yasaklı / şüpheli çıkarsa log satırı da işaretlenir ("Nereden" ve "Cihazdaki aynı kimlikli kopyalar" satırları). Örnek: logda `appleskin` görünüyor ama cihazdaki `appleskin` kimlikli jar'ın içi TriggerBot ise log da işaretlenir.
 - **Aktif Client:** Şu an çalışan Minecraft'ı inceler: hangi sürüm, hangi başlatıcı, hangi dosyaları kullanıyor, içine bir şey enjekte edilmiş mi.
 - **Bluetooth / USB:** Bilgisayara takılmış cihazların listesi (bilgi amaçlı).
 - **Prefetch:** Windows, çalıştırılan programların kaydını tutar. Yakın zamanda çalıştırılıp sonra silinmiş hile programlarını buradan yakalar.
 - **Olay Görüntüleyicisi:** Windows kayıtlarında, izleri silmek için yapılan işlemleri arar.
-- **DLL / Yerel Modül:** Oyunun içine sonradan yüklenmiş hile dosyalarını (DLL) arar.
-- **String Scanner:** Oyunun belleğinde kalan hile izlerini arar. Sohbette yazılan hile isimleri sayılmaz, sadece hilenin kendisinden kalan izler sayılır.
-- **Tarayıcı Geçmişi:** İnternetten indirilen dosyaları kontrol eder. **Şifrelerinize ve çerezlerinize dokunmaz.**
+- **DLL / Yerel Modül:** Oyunun içine sonradan yüklenmiş hile dosyalarını (DLL) arar. DLL'ler **adına değil işlevine** göre değerlendirilir:
+  - **Kütüphane taklidi:** Minecraft'ın kendi kütüphanesi (`glfw.dll`, `OpenAL.dll`, `lwjgl.dll`) gibi davranıp gerçeğini içinde taşıyan / ona yönlendiren sahte DLL. Gerçek kütüphane Java'ya bağlanmaz, menü çizmez, sahte tıklama göndermez.
+  - **Oyun içi hile iskeleti:** Java'ya bağlanma + oyun üstü menü (ImGui) + sahte tıklama / tuş dinleme.
+  - **Ayar yazılarının anlattığı işlev:** Modül adı "Drift Lock" ya da "Pulse Gate" olsa bile ayar yazıları ("Reaction (ms)", "Skip teammates", "Sword / Axe only", "Hit Window") işlevi ele verir.
+  - **Uzaktan sınıf yükleyici:** İçinde Java sınıfı olmayan, internetten aldığı sınıfları oyuna tanımlayan DLL / EXE (VDS / webhook'tan çekilen sınıflar).
+  - Aynı kontrol Disk Taraması, Journal ve Tarayıcı indirmeleri ile mod jar'larının içindeki DLL'ler için de yapılır.
+- **String Scanner:** Oyunun belleğinde kalan hile izlerini arar. Sohbette yazılan hile isimleri sayılmaz, sadece hilenin kendisinden kalan izler sayılır. Ayrıca:
+  - Bellekte bulunan **Java sınıf baytlarını** adına değil **davranışına** göre inceler. Diske hiç yazılmadan internetten / VDS'den çekilip yüklenen sınıflar da böyle yakalanır ("BELLEKTE HİLE SINIFI"). Sınıf Java dışından (bir DLL'den) tanımlanmışsa KESİN, Java yığınındaysa ŞÜPHELİ yazar; Mod Taraması o sınıfı içeren bir dosya bulmadıysa sınıf dosyasız yüklenmiştir.
+  - Dosyasız bellekte çalışan thread'leri (unbacked thread) ve stringlerin geldiği, javaw'a yüklü DLL'leri de listeler; her DLL'in dosyası tam analizden geçer.
+- **Tarayıcı Geçmişi:** İnternetten indirilen dosyaları kontrol eder. **Şifrelerinize ve çerezlerinize dokunmaz.** Listede önce işaretli satırlar (hile / yasaklı / şüpheli içerikli indirme, hile sitesi, hile indirilen site), sonra **tüm indirmeler** ve **ziyaret edilen tüm siteler** (site başına bir satır, son ziyarete göre) gösterilir. İşaretsiz satırlar yalnızca ekranda görünür; kaydedilen rapora yazılmaz.
 - **Journal Geçmişi:** Windows'un dosya değişiklik kaydına bakar. Yakın zamanda silinen ya da adı değiştirilen hile dosyalarını yakalar.
 
 ---

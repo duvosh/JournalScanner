@@ -1604,7 +1604,7 @@ dependencies = [
 
 [[package]]
 name = "js-cli"
-version = "2.0.11"
+version = "2.0.12"
 dependencies = [
  "js-core",
  "mimalloc",
@@ -1612,7 +1612,7 @@ dependencies = [
 
 [[package]]
 name = "js-core"
-version = "2.0.11"
+version = "2.0.12"
 dependencies = [
  "bzip2",
  "cab",
@@ -1620,6 +1620,7 @@ dependencies = [
  "delharc",
  "fancy-regex",
  "flate2",
+ "js-native",
  "liblzma",
  "lz4_flex",
  "lzma-rs",
@@ -1638,7 +1639,7 @@ dependencies = [
 
 [[package]]
 name = "js-gui"
-version = "2.0.11"
+version = "2.0.12"
 dependencies = [
  "eframe",
  "egui",
@@ -1654,7 +1655,7 @@ dependencies = [
 
 [[package]]
 name = "js-native"
-version = "2.0.11"
+version = "2.0.12"
 dependencies = [
  "memchr",
  "windows",

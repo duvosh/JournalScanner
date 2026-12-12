@@ -54,6 +54,10 @@ pub struct LogHit {
     pub basis: String,
     pub same: bool,
     pub category: String,
+    /// Logdaki mod kimliğinin cihazdaki diğer kopyaları: (yol, karar, aynı sürüm mü).
+    pub copies: Vec<(String, String, bool)>,
+    /// Jar'ın bulunduğu yer (oyunun mods klasörü / cihazın başka bir yeri).
+    pub origin: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -856,6 +860,105 @@ impl JarIndex {
     }
 }
 
+/// Cihazdaki mod jar'larının kimlik dizini (oyunun mods klasörü dışındaki kopyalar için).
+/// Dosya adına değil, jar'ın kendi tanıtım dosyasındaki (fabric.mod.json / mods.toml ...)
+/// kimliğe bakılır.
+#[derive(Default)]
+struct DeviceJars {
+    built: bool,
+    by_id: BTreeMap<String, Vec<(String, String)>>,
+}
+
+impl DeviceJars {
+    fn roots() -> StrList {
+        let home = {
+            let h = env("USERPROFILE");
+            if h.is_empty() {
+                home_dir()
+            } else {
+                h
+            }
+        };
+        let mut r: StrList = Vec::new();
+        for n in [
+            "Desktop",
+            "Downloads",
+            "Documents",
+            "OneDrive",
+            "Masaüstü",
+            "İndirilenler",
+            "Belgeler",
+        ] {
+            r.push(path_join(&home, n));
+        }
+        let tmp = env("TEMP");
+        if !tmp.is_empty() {
+            r.push(tmp);
+        }
+        r.extend(launcher_roots());
+        for x in split(&env("JS_LOG_COPY_ROOTS"), ";", -1) {
+            if !strip(&x, WS_CHARS).is_empty() {
+                r.push(strip(&x, WS_CHARS));
+            }
+        }
+        let mut seen = BTreeSet::new();
+        r.into_iter()
+            .filter(|d| is_dir(d) && seen.insert(path_norm(d)))
+            .collect()
+    }
+
+    fn walk(&mut self, d: &str, depth: i32, budget: &mut i32) {
+        if depth < 0 || *budget <= 0 {
+            return;
+        }
+        let mut ents = Vec::new();
+        if !list_dir(d, &mut ents) {
+            return;
+        }
+        for e in &ents {
+            *budget -= 1;
+            if *budget <= 0 {
+                return;
+            }
+            if e.is_dir {
+                if e.reparse || e.is_link {
+                    continue;
+                }
+                let low = py_lower(&e.name);
+                if skip_walk_dir(&low) || low == ".gradle" || low == ".m2" || low == "versions" {
+                    continue;
+                }
+                self.walk(&e.path, depth - 1, budget);
+            } else if e.is_file {
+                let sz = file_size(&e.path).unwrap_or(0);
+                if !(64..=(256u64 << 20)).contains(&sz) {
+                    continue;
+                }
+                match read_file(&e.path, 4, 0) {
+                    Some(h) if h == b"PK\x03\x04" => {}
+                    _ => continue,
+                }
+                for (id, ver) in jar_meta(&e.path) {
+                    if !id.is_empty() {
+                        self.by_id.entry(id).or_default().push((ver, e.path.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    fn get(&mut self, id: &str) -> Vec<(String, String)> {
+        if !self.built {
+            self.built = true;
+            let mut budget = 60000;
+            for r in Self::roots() {
+                self.walk(&r, 7, &mut budget);
+            }
+        }
+        self.by_id.get(id).cloned().unwrap_or_default()
+    }
+}
+
 fn resolve_jar(m: &LogMod, info: &LogInfo, folders: &[String], jidx: &mut JarIndex) -> (String, bool) {
     if let Some(f) = m.fresh {
         if !m.path.is_empty() && is_file(&m.path) {
@@ -906,6 +1009,14 @@ fn resolve_jar(m: &LogMod, info: &LogInfo, folders: &[String], jidx: &mut JarInd
     (other, false)
 }
 
+/// Her kurulumda bulunan çekirdek kimlikler: cihaz genelinde kopya aramaya değmez.
+fn is_trivial_id(id: &str) -> bool {
+    matches!(
+        id,
+        "minecraft" | "java" | "fabricloader" | "fabric-loader" | "forge" | "neoforge" | "quilt_loader" | "mixinextras"
+    ) || (id.starts_with("fabric-") && id.ends_with("-api-v1"))
+}
+
 fn cat_of_rank(r: i32) -> &'static str {
     if r >= 3 {
         "KESIN_HILE"
@@ -927,6 +1038,9 @@ struct PlanRow {
     m: LogMod,
     jar: String,
     same: bool,
+    origin: String,
+    /// (yol, aynı sürüm mü)
+    copies: Vec<(String, bool)>,
 }
 
 pub fn scan_logs(
@@ -1038,6 +1152,7 @@ pub fn scan_logs(
     parsed.retain(|p| !p.info.mods.is_empty());
     let mut plan: Vec<(usize, Vec<PlanRow>)> = Vec::new();
     let mut need: BTreeMap<String, String> = BTreeMap::new(); // norm -> gerçek yol
+    let mut devjars = DeviceJars::default();
     for (k, pr) in parsed.iter().enumerate() {
         let mut folders: StrList = Vec::new();
         let md = path_join(&path_dirname(&path_normpath(&pr.d)), "mods");
@@ -1046,14 +1161,49 @@ pub fn scan_logs(
         }
         let mut rows = Vec::new();
         for (key, lm) in &pr.info.mods {
-            let (jar, same) = resolve_jar(lm, &pr.info, &folders, &mut jidx);
-            if !jar.is_empty() && (same || verified_id(key).is_some()) {
+            let (mut jar, mut same) = resolve_jar(lm, &pr.info, &folders, &mut jidx);
+            let mut origin = if jar.is_empty() {
+                String::new()
+            } else {
+                "oyunun mods klasörü / logdaki yol".to_string()
+            };
+            // Oyunun klasöründe yoksa (silinmiş / taşınmış) ya da sürüm farklıysa: aynı
+            // kimlikli kopyaları cihazın geri kalanında ara ve onları da tara.
+            let mut copies: Vec<(String, bool)> = Vec::new();
+            if (jar.is_empty() || !same) && !lm.nested && !is_trivial_id(key) {
+                for (ver, p) in devjars.get(key) {
+                    if !jar.is_empty() && path_norm(&p) == path_norm(&jar) {
+                        continue;
+                    }
+                    let sv = ver == lm.version;
+                    if copies.iter().any(|(q, _)| path_norm(q) == path_norm(&p)) {
+                        continue;
+                    }
+                    copies.push((p, sv));
+                    if copies.len() >= 6 {
+                        break;
+                    }
+                }
+                if let Some((p, _)) = copies.iter().find(|(_, sv)| *sv) {
+                    if jar.is_empty() || !same {
+                        jar = p.clone();
+                        same = true;
+                        origin = "oyunun klasöründe YOK; aynı kimlik + sürüm cihazın başka bir yerinde bulundu (taşınmış / saklanmış)".to_string();
+                    }
+                }
+                for (p, _) in &copies {
+                    need.insert(path_norm(p), p.clone());
+                }
+            }
+            if !jar.is_empty() {
                 need.insert(path_norm(&jar), jar.clone());
             }
             rows.push(PlanRow {
                 m: lm.clone(),
                 jar,
                 same,
+                origin,
+                copies,
             });
         }
         plan.push((k, rows));
@@ -1098,9 +1248,20 @@ pub fn scan_logs(
                 code = code_of.get(&path_norm(&row.jar)).cloned();
             }
             let known = verified_id(&row.m.id);
+            let copies: Vec<(String, String, bool)> = row
+                .copies
+                .iter()
+                .map(|(p, sv)| {
+                    let v = code_of
+                        .get(&path_norm(p))
+                        .map(|c| c.verdict.clone())
+                        .unwrap_or_else(|| "OKUNAMADI".to_string());
+                    (p.clone(), v, *sv)
+                })
+                .collect();
             if let Some(c) = &code {
                 if row.same && c.verdict != "OKUNAMADI" {
-                    if c.rank >= 2 {
+                    if c.rank >= 1 {
                         let mut cat = String::new();
                         let mut best = -1;
                         for f in &c.findings {
@@ -1121,6 +1282,8 @@ pub fn scan_logs(
                             basis: "kod".to_string(),
                             same: true,
                             category: cat,
+                            copies,
+                            origin: row.origin,
                         });
                     }
                     continue;
@@ -1135,6 +1298,37 @@ pub fn scan_logs(
                     basis: "kimlik".to_string(),
                     same: row.same,
                     category: k.category.to_string(),
+                    copies,
+                    origin: row.origin,
+                });
+                continue;
+            }
+            // Oyunun yüklediği jar bulunamadı / temiz değil ama cihazdaki aynı kimlikli bir
+            // kopyanın KODU hile / yasaklı / şüpheli: log satırı da işaretlenir.
+            let mut best: Option<(i32, ResultSP, String, bool)> = None;
+            for (p, sv) in &row.copies {
+                if let Some(c) = code_of.get(&path_norm(p)) {
+                    if c.rank >= 1 && c.verdict != "OKUNAMADI" && best.as_ref().is_none_or(|b| c.rank > b.0) {
+                        best = Some((c.rank, c.clone(), p.clone(), *sv));
+                    }
+                }
+            }
+            if let Some((rank, c, p, sv)) = best {
+                let r = if sv { rank } else { rank.min(1) };
+                hits.push(LogHit {
+                    r#mod: row.m,
+                    jar: p,
+                    code: Some(c),
+                    known,
+                    basis: "kopya".to_string(),
+                    same: sv,
+                    category: cat_of_rank(r.max(1)).to_string(),
+                    copies,
+                    origin: if sv {
+                        "aynı kimlik + sürümdeki kopya cihazda bulundu".to_string()
+                    } else {
+                        "aynı kimlikli (farklı sürüm) kopya cihazda bulundu".to_string()
+                    },
                 });
             }
         }

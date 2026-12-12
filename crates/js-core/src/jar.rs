@@ -2352,6 +2352,38 @@ fn add_finding(
     f.units.push(u);
     res.findings.push(f);
 }
+/// Yerel (DLL/EXE) dosya için işlev/yapı analizi bulgusu.
+pub fn native_finding(h: &crate::native::NativeHit, inner: &str) -> Finding {
+    let mut f = Finding {
+        key: "native_behavior".to_string(),
+        label: if inner.is_empty() {
+            h.label.clone()
+        } else {
+            format!("İçinde: {}", h.label)
+        },
+        category: if h.rank >= 3 { "KESIN_HILE" } else { "SUPHELI" }.to_string(),
+        explain: if inner.is_empty() {
+            h.explain.clone()
+        } else {
+            format!("Arşivin içindeki '{}' dosyası: {}", inner, h.explain)
+        },
+        ..Default::default()
+    };
+    let mut u = Unit {
+        unit: if inner.is_empty() {
+            "dosya".to_string()
+        } else {
+            inner.to_string()
+        },
+        ..Default::default()
+    };
+    let g: RowGroup = h.rows.iter().map(|r| rw("hint", "-", r)).collect();
+    u.groups.push(g);
+    f.units.push(u);
+    f.unit_count = 1;
+    f
+}
+
 fn addf(res: &mut ScanResult, key: &str, label: &str, category: &str, explain: &str, rows: RowGroup) {
     add_finding(res, key, label, category, explain, rows, "jar");
 }
@@ -3515,6 +3547,15 @@ fn loader_checks(
             return;
         }
     }
+    for np in nested_pe.iter().take(24) {
+        if let Some(h) = crate::native::native_assess(&np.1) {
+            let f = native_finding(&h, &np.0);
+            res.findings.push(f);
+            if h.rank >= 3 {
+                return;
+            }
+        }
+    }
 }
 
 fn words_of(text: &str) -> StrList {
@@ -3661,6 +3702,56 @@ fn cheat_terms(res: &mut ScanResult, evs_in: &[&ClassEv]) {
         "Hile terimleri",
         "KESIN_HILE",
         "Minecraft koduna dokunan sınıflarda hile modüllerinin TAM adları bulundu.",
+        rows,
+    );
+}
+
+/// Modül adları değiştirilmiş olsa bile ayar yazıları hile İŞLEVİNİ tarif ediyorsa
+/// ("Reaction (ms)", "Skip teammates", "Sword / Axe only" ...). Tek başına KESİN değildir;
+/// davranış imzasıyla birlikte ikinci bağımsız kanıt sayılır.
+fn function_settings(res: &mut ScanResult, evs: &[&ClassEv]) {
+    use js_native::behave::*;
+    if !evs.iter().any(|e| touches_mc(e)) {
+        return;
+    }
+    let mut out: [StrList; SEM_N] = Default::default();
+    let mut where_: [String; SEM_N] = Default::default();
+    for e in evs {
+        for x in &e.strings {
+            if x.is_empty() || ulen(x) > 72 {
+                continue;
+            }
+            let before: Vec<usize> = out.iter().map(|v| v.len()).collect();
+            sem_classify(x, &mut out);
+            for c in 0..SEM_N {
+                if out[c].len() > before[c] && where_[c].is_empty() {
+                    where_[c] = e.name.clone();
+                }
+            }
+        }
+    }
+    let n = sem_combat_count(&out);
+    if n < 3 || (out[SEM_MODUI].is_empty() && out[SEM_UNLOAD].is_empty()) {
+        return;
+    }
+    let mut rows: RowGroup = Vec::new();
+    for c in 0..SEM_N {
+        if out[c].is_empty() {
+            continue;
+        }
+        let ex: StrList = out[c].iter().take(3).map(|t| format!("\"{}\"", t)).collect();
+        rows.push(rw("hint", &where_[c], &format!("{}: {}", SEM_NAME[c], join(&ex, ", "))));
+    }
+    addf(
+        res,
+        "function_settings",
+        "Ayar yazıları hile işlevi tarif ediyor",
+        "SUPHELI",
+        &format!(
+            "Koddaki menü / ayar yazıları {} farklı savaş hilesi işlevini anlatıyor (hedef seçme, otomatik vuruş zamanlaması, nişan, silah koşulu ...). \
+             Modül adları değiştirilmiş olsa bile işlev aynıdır. Tek başına kesin kanıt değildir; elle kontrol edin.",
+            n
+        ),
         rows,
     );
 }
@@ -4162,6 +4253,7 @@ const PROOF_KEYS: &[&str] = &[
     "handle_closer",
     "handle_closer_mod",
     "native_injector",
+    "native_behavior",
     "injector",
     "memory_loader",
     "hidden_loader",
@@ -4244,6 +4336,11 @@ pub fn certainty_gate(res: &mut ScanResult, conceal: &[String]) {
     for &i in &kesin {
         let f = &res.findings[i];
         if (f.key == "java_agent" || f.key == "cheat_terms") && !support.contains(&f.label) {
+            support.push(f.label.clone());
+        }
+    }
+    for f in &res.findings {
+        if f.key == "function_settings" && !support.contains(&f.label) {
             support.push(f.label.clone());
         }
     }
@@ -5363,6 +5460,9 @@ pub fn scan_jar_bytes(
         } else {
             cheat_terms(&mut res, &mod_evs);
         }
+        if !res.trusted_infra {
+            function_settings(&mut res, if is_vanilla { &evs } else { &mod_evs });
+        }
     }
     if !shallow && !is_server_plugin && !res.trusted_infra {
         obfuscation(&mut res, &mod_evs);
@@ -5537,6 +5637,9 @@ pub fn scan_jar(path: &str) -> ScanResult {
         r.error = "okunamadı".to_string();
         return r;
     };
+    if data.starts_with(b"MZ") && data.len() > 1024 {
+        return scan_native_file(path, &data);
+    }
     let mut res = scan_jar_bytes(&path_basename(path), &data, 0, path, false, None);
     if !py_lower(path).ends_with(".jar") {
         res.notes
@@ -5553,6 +5656,39 @@ pub fn scan_jar(path: &str) -> ScanResult {
         weak_to_notes(&mut res);
     }
     res
+}
+
+/// Tek bir DLL / EXE dosyasının taranması (tam yerel analiz).
+pub fn scan_native_file(path: &str, data: &[u8]) -> ScanResult {
+    let mut r = new_result(&path_basename(path), data, path);
+    r.kind = "Yerel program (PE)".to_string();
+    let mut ex = String::new();
+    let mut evd: StrList = Vec::new();
+    if pe_injector_check(data, &mut ex, &mut evd) {
+        let g: RowGroup = evd.iter().take(8).map(|e| rw("hint", "-", e)).collect();
+        add_finding(
+            &mut r,
+            "native_injector",
+            "Java'ya (Minecraft) kod enjekte eden yerel program",
+            "KESIN_HILE",
+            &ex,
+            g,
+            "dosya",
+        );
+    }
+    let a = crate::native::analyze(data);
+    if let Some(h) = crate::native::hit_of(&a) {
+        r.findings.push(native_finding(&h, ""));
+    }
+    r.notes.extend(js_native::analyze::render_analysis(&a));
+    let mut rank = 0;
+    for f in &r.findings {
+        rank = rank.max(category_rank(&f.category));
+    }
+    r.rank = rank;
+    r.verdict = verdict_by_rank(rank);
+    r.relevant = true;
+    r
 }
 
 pub fn candidate_files(root: &str) -> StrList {

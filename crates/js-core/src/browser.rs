@@ -66,6 +66,9 @@ pub struct BrowserScan {
     pub unreadable: i32,
     pub verdict: String,
     pub hits: Vec<BrowserHit>,
+    /// Listelenen tüm site (alan adı) sayısı / işaretsiz indirme sayısı.
+    pub sites: i32,
+    pub plain_downloads: i32,
     pub notes: StrList,
     pub errors: StrList,
     pub sources: StrList,
@@ -88,6 +91,8 @@ impl Default for BrowserScan {
             unreadable: 0,
             verdict: "TEMIZ".to_string(),
             hits: Vec::new(),
+            sites: 0,
+            plain_downloads: 0,
             notes: Vec::new(),
             errors: Vec::new(),
             sources: Vec::new(),
@@ -657,7 +662,8 @@ fn tag_order(t: char) -> i32 {
         'k' => 0,
         'y' => 1,
         's' => 2,
-        _ => 3,
+        'i' => 3,
+        _ => 4,
     }
 }
 
@@ -851,6 +857,19 @@ pub fn scan_browsers(days: i32, progress: Option<StrProgress>, stop: Option<&Sto
                 s.hits.push(h.clone());
             } else {
                 s.clean_files += 1;
+                if tokn.is_empty() && tokh.is_empty() {
+                    h.verdict = "TEMIZ".to_string();
+                    h.tag = 't';
+                    h.reason = "İçerik okundu: hile / yasaklı işlev kodu yok".to_string();
+                    h.detail = vec![format!("[TEMİZ - içerik okundu]  {}", h.title)];
+                    h.detail.extend(head.iter().cloned());
+                    h.detail.push(
+                        "  Sonuç    : Dosyanın içeriği kod analiz motoruyla okundu, hile / yasaklı işlev kodu BULUNAMADI."
+                            .to_string(),
+                    );
+                    s.plain_downloads += 1;
+                    s.hits.push(h.clone());
+                }
                 if !tokn.is_empty() || !tokh.is_empty() {
                     h.verdict = "BILGI".to_string();
                     h.tag = 'i';
@@ -870,6 +889,23 @@ pub fn scan_browsers(days: i32, progress: Option<StrProgress>, stop: Option<&Sto
             }
         } else {
             s.unreadable += 1;
+            if tokn.is_empty() && tokh.is_empty() {
+                h.verdict = if h.file_exists || h.in_recycle {
+                    "OKUNAMADI".to_string()
+                } else {
+                    "DOSYA YOK".to_string()
+                };
+                h.tag = 't';
+                h.reason = "Dosyanın içeriği okunamadı (cihazda yok / erişilemedi): karar verilmedi".to_string();
+                h.detail = vec![format!("[İÇERİK OKUNAMADI]  {}", h.title)];
+                h.detail.extend(head.iter().cloned());
+                h.detail.push(
+                    "  Sonuç    : Dosya cihazda / Geri Dönüşüm Kutusu'nda yok ya da okunamadı; karar verilmedi."
+                        .to_string(),
+                );
+                s.plain_downloads += 1;
+                s.hits.push(h.clone());
+            }
             if !tokn.is_empty() || !tokh.is_empty() {
                 h.verdict = "BILGI".to_string();
                 h.tag = 'i';
@@ -894,68 +930,138 @@ pub fn scan_browsers(days: i32, progress: Option<StrProgress>, stop: Option<&Sto
         }
     }
 
-    let mut host_done: BTreeSet<String> = BTreeSet::new();
+    // Ziyaret edilen TÜM siteler (alan adı başına bir satır). Hile sitesi / hile içerikli
+    // dosyanın indirildiği site işaretlenir ve listede başa alınır.
+    struct Site {
+        host: String,
+        url: String,
+        title: String,
+        browser: String,
+        profile: String,
+        when: f64,
+        visits: i64,
+        pages: i32,
+    }
+    let mut sites: BTreeMap<String, Site> = BTreeMap::new();
     for v in visits.values() {
+        let host = host_of(&v.url);
+        if host.is_empty() {
+            continue;
+        }
+        let key = py_lower(&host);
+        let e = sites.entry(key).or_insert_with(|| Site {
+            host: host.clone(),
+            url: v.url.clone(),
+            title: v.title.clone(),
+            browser: v.browser.clone(),
+            profile: v.profile.clone(),
+            when: v.when,
+            visits: 0,
+            pages: 0,
+        });
+        e.visits += v.count.max(1);
+        e.pages += 1;
+        if v.when > e.when {
+            e.when = v.when;
+            e.url = v.url.clone();
+            e.title = v.title.clone();
+            e.browser = v.browser.clone();
+            e.profile = v.profile.clone();
+        }
+    }
+    let mut site_hits: Vec<(f64, BrowserHit)> = Vec::new();
+    for st in sites.values() {
         if stopped() {
             break;
         }
-        let host = host_of(&v.url);
-        let tok = match_cheat_token(&norm_alnum(&host));
-        if tok.is_empty() {
-            continue;
-        }
-        if !host_done.insert(py_lower(&host)) {
-            continue;
-        }
+        let tok = match_cheat_token(&norm_alnum(&st.host));
+        let lh = py_lower(&st.host);
+        let dl_from: Vec<&BrowserHit> = dlhits.iter().filter(|d| py_lower(&d.host) == lh).collect();
+        let bad_dl: Vec<String> = s
+            .hits
+            .iter()
+            .filter(|d| d.kind == "indirme" && matches!(d.tag, 'k' | 'y' | 's') && py_lower(&d.host) == lh)
+            .map(|d| format!("{} ({})", d.title, goster_buyuk(&d.verdict)))
+            .collect();
+        let when = if st.when != 0.0 {
+            fmt_dt(Some(st.when))
+        } else {
+            String::new()
+        };
+        let flagged = !tok.is_empty() || !bad_dl.is_empty();
         let mut h = BrowserHit {
             kind: "ziyaret".to_string(),
-            browser: v.browser.clone(),
-            profile: v.profile.clone(),
-            host: host.clone(),
-            url: v.url.clone(),
+            browser: st.browser.clone(),
+            profile: st.profile.clone(),
+            host: st.host.clone(),
+            url: st.url.clone(),
             title: format!(
                 "{}{}",
-                host,
-                if v.title.is_empty() {
+                st.host,
+                if st.title.is_empty() {
                     String::new()
                 } else {
-                    format!("  -  {}", uslice(&v.title, 60))
+                    format!("  -  {}", uslice(&st.title, 60))
                 }
             ),
-            when: if v.when != 0.0 {
-                fmt_dt(Some(v.when))
+            when: when.clone(),
+            verdict: if flagged { "BILGI" } else { "ZIYARET" }.to_string(),
+            tag: if flagged { 'i' } else { 't' },
+            reason: if !bad_dl.is_empty() {
+                format!(
+                    "Bu siteden hile / yasaklı içerikli dosya indirilmiş: {}",
+                    bad_dl.join(", ")
+                )
+            } else if !tok.is_empty() {
+                format!("Bilinen hile istemcisi sitesi ziyaret edilmiş ({})", tok)
             } else {
-                String::new()
+                "Ziyaret edilen site".to_string()
             },
-            verdict: "BILGI".to_string(),
-            tag: 'i',
-            reason: format!("Bilinen hile istemcisi sitesi ziyaret edilmiş ({})", tok),
             ..Default::default()
         };
-        let lh = py_lower(&host);
-        let dl_from = dlhits.iter().filter(|d| py_lower(&d.host) == lh).count();
         h.detail = vec![
-            format!("[BİLGİ - site ziyareti]  {}", host),
+            format!(
+                "[{}]  {}",
+                if flagged {
+                    "BİLGİ - işaretli site"
+                } else {
+                    "site ziyareti"
+                },
+                st.host
+            ),
             format!("  Tarayıcı : {} / {}", h.browser, h.profile),
-            format!("  Adres    : {}", v.url),
-            format!("  Son ziyaret: {}", if h.when.is_empty() { "-" } else { &h.when }),
-            format!("  Ziyaret  : {} kez", v.count),
-            format!("  Eşleşme  : {}", tok),
-            format!("  Bu siteden indirme kaydı: {}", dl_from),
-            "  Not      : Ziyaret tek başına hile KANITI değildir. Bu siteden indirilen dosyalar varsa".to_string(),
-            "             içerikleri yukarıda kod analiz motoruyla okunup ayrı karar verildi.".to_string(),
+            format!("  Son adres: {}", st.url),
+            format!("  Son ziyaret: {}", if when.is_empty() { "-" } else { &when }),
+            format!("  Ziyaret  : {} kez, {} farklı sayfa", st.visits, st.pages),
+            format!("  Bu siteden indirme kaydı: {}", dl_from.len()),
         ];
-        s.hits.push(h);
+        if !tok.is_empty() {
+            h.detail.push(format!("  Eşleşme  : bilinen hile adı '{}'", tok));
+        }
+        for b in &bad_dl {
+            h.detail.push(format!("  Hile içerikli indirme: {}", b));
+        }
+        h.detail.push(
+            "  Not      : Ziyaret tek başına hile KANITI değildir; karar indirilen dosyaların İÇERİĞİNDEN verilir."
+                .to_string(),
+        );
+        site_hits.push((st.when, h));
     }
+    s.sites = site_hits.len() as i32;
+    site_hits.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    s.hits.extend(site_hits.into_iter().map(|x| x.1));
 
     for h in &s.hits {
         match h.tag {
             'k' => s.kesin += 1,
             'y' => s.yasakli += 1,
             's' => s.supheli += 1,
-            _ => s.info += 1,
+            'i' => s.info += 1,
+            _ => {}
         }
     }
+    // İşaretliler başta; sonra indirmeler, en sonda siteler (sıralama kararlı: siteler
+    // son ziyarete göre yeniden eskiye).
     s.hits.sort_by(|a, b| {
         tag_order(a.tag)
             .cmp(&tag_order(b.tag))
@@ -1027,10 +1133,15 @@ pub fn browser_overview_lines(s: &BrowserScan) -> Vec<String> {
     }
     if s.info != 0 {
         l.push(format!(
-            "Bilgi satırı: {} (hile sitesi ziyareti / içeriği okunamayan ya da temiz çıkan hile adli indirme)",
+            "Bilgi satırı: {} (hile sitesi ziyareti / hile indirilen site / içeriği okunamayan ya da temiz çıkan hile adlı indirme)",
             s.info
         ));
     }
+    l.push(format!(
+        "Listede: işaretliler en üstte; sonra diğer {} indirme ve ziyaret edilen {} sitenin tamamı (son ziyarete göre).",
+        s.plain_downloads, s.sites
+    ));
+    l.push("İşaretsiz indirme ve siteler yalnızca bu ekranda görünür; kaydedilen rapora yalnızca işaretli satırlar yazılır.".to_string());
     if !s.sources.is_empty() {
         l.push(String::new());
         l.push("Taranan tarayıcı/profiller:".to_string());

@@ -82,7 +82,13 @@ pub fn str_overview_lines(d: &js_core::dllscan::DllScanResult) -> Vec<String> {
     }
     l.extend(d.mem_overview.iter().cloned());
     l.push(String::new());
-    l.push("Bulgu yoksa javaw belleğinde hile metni kümesi bulunamadı.".into());
+    l.push("Bu sayfa javaw içindeki her şeyi gösterir: bellekteki hile metinleri, bellekte bulunan".into());
+    l.push("Java sınıf baytları (dosyasız / uzaktan yüklenmiş sınıflar dahil, adından değil".into());
+    l.push("davranışından), dosyasız çalışan thread'ler (unbacked thread) ve stringlerin geldiği".into());
+    l.push("javaw'a yüklü DLL'ler. Her DLL'in dosyası tam analizden geçirilir (adı ne olursa olsun:".into());
+    l.push("kütüphane taklidi, Java bağlantısı, oyun üstü menü, ayar yazılarının anlattığı işlev).".into());
+    l.push(String::new());
+    l.push("Bulgu yoksa javaw içinde hile izi bulunamadı.".into());
     l
 }
 
@@ -669,7 +675,7 @@ impl App {
         let (mut kk, mut ss) = (0, 0);
         let mut first = String::new();
         for f in &d.findings {
-            if !js_core::dllscan::dll_finding_is_memory(f) {
+            if !js_core::dllscan::dll_finding_in_javaw(f) {
                 continue;
             }
             let loc = if f.path.is_empty() {

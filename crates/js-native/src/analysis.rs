@@ -208,6 +208,12 @@ pub struct Analysis {
     pub hid_stack: i32,
     pub hid_xor: i32,
     pub hid_payload: i32,
+    /// İsimden bağımsız işlev/yapı analizi (behave.rs): 0 yok, 2 şüpheli, 3 kesin.
+    pub nb_level: i32,
+    pub nb_why: String,
+    pub nb_notes: Vec<String>,
+    pub sem_notes: Vec<String>,
+    pub sem_classes: i32,
 }
 
 impl Default for Analysis {
@@ -277,6 +283,11 @@ impl Default for Analysis {
             hid_stack: 0,
             hid_xor: 0,
             hid_payload: 0,
+            nb_level: 0,
+            nb_why: String::new(),
+            nb_notes: Vec::new(),
+            sem_notes: Vec::new(),
+            sem_classes: 0,
         }
     }
 }

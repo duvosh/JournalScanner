@@ -437,6 +437,7 @@ pub fn analyze_buffer(d: &[u8], o: &AnalyzeOpts, a: &mut Analysis) {
     }
     build_cat_labels(a);
     build_sd(a);
+    crate::behave::assess(d, o, a);
     score(a);
 }
 
@@ -587,6 +588,24 @@ pub fn render_analysis(a: &Analysis) -> Vec<String> {
                         &join_l(&a.cat_labels[c as usize], 14, ", "),
                     );
                 }
+            }
+        }
+    }
+    if !a.nb_notes.is_empty() || !a.sem_notes.is_empty() {
+        hdr(&mut l, "İŞLEV / YAPI ANALİZİ (isimlerden bağımsız)");
+        for n in &a.nb_notes {
+            line(&mut l, n);
+        }
+        if !a.sem_notes.is_empty() {
+            line(
+                &mut l,
+                &format!(
+                    "Menü / ayar yazılarının anlattığı işlevler ({} savaş işlevi):",
+                    a.sem_classes
+                ),
+            );
+            for n in &a.sem_notes {
+                line(&mut l, &format!("  - {}", n));
             }
         }
     }

@@ -674,6 +674,39 @@ pub fn log_result_lines(r: &LogResult, indent: &str) -> StrList {
                 "{ind}     Jar        : diskte bulunamadı (silinmiş / taşınmış / başka klasörde olabilir)"
             ));
         }
+        if !h.origin.is_empty() {
+            l.push(format!("{ind}     Nereden    : {}", h.origin));
+        }
+        if !h.copies.is_empty() {
+            l.push(format!(
+                "{ind}     Cihazdaki aynı kimlikli kopyalar ({}; dosya adına değil mod kimliğine bakıldı):",
+                h.copies.len()
+            ));
+            for (p, v, sv) in h.copies.iter().take(6) {
+                l.push(format!(
+                    "{ind}        - {}  -> {}{}",
+                    p,
+                    goster_buyuk(v),
+                    if *sv {
+                        "   (aynı sürüm)"
+                    } else {
+                        "   (farklı sürüm)"
+                    }
+                ));
+            }
+        }
+        if h.basis == "kopya" {
+            if let Some(code) = &h.code {
+                l.push(format!(
+                    "{ind}     Karar      : Logdaki mod kimliği '{}' ile aynı kimliği taşıyan kopyanın KODU okundu -> {}",
+                    m.id,
+                    goster_buyuk(&code.verdict)
+                ));
+                for f in code.findings.iter().take(5) {
+                    l.push(format!("{ind}        - {}  [{}]", f.label, cat_tr(&f.category)));
+                }
+            }
+        }
         if h.basis == "kod" && h.code.is_some() {
             if let Some(code) = &h.code {
                 l.push(format!(

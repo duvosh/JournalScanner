@@ -2427,6 +2427,9 @@ impl DiskScanner {
         let mut ex = String::new();
         let mut ev: StrList = Vec::new();
         if !pe_injector_check(data, &mut ex, &mut ev) {
+            if let Some(h) = crate::native::native_assess(data) {
+                self.add_native(label, data, ext, h);
+            }
             return;
         }
         let mut res = ScanResult {
@@ -2468,6 +2471,32 @@ impl DiskScanner {
         u.groups.push(g);
         f.units.push(u);
         res.findings.push(f);
+        let loc = location_note(label);
+        if !loc.is_empty() {
+            res.notes.insert(0, loc);
+        }
+        self.add_flagged(res);
+    }
+
+    fn add_native(&self, label: &str, data: &[u8], ext: &str, h: crate::native::NativeHit) {
+        let mut res = ScanResult {
+            file: label.to_string(),
+            name: path_basename(label),
+            sha256: sha256_hex(data),
+            size: data.len() as u64,
+            verdict: verdict_by_rank(h.rank),
+            rank: h.rank,
+            kind: "Yerel program (PE)".to_string(),
+            ..Default::default()
+        };
+        if ext != ".exe" && ext != ".dll" {
+            res.notes.push(format!(
+                "Dosya uzantısı '{}' ama içeriği bir Windows programı/DLL.",
+                ext
+            ));
+        }
+        res.findings.push(crate::jar::native_finding(&h, ""));
+        res.notes.extend(h.report.iter().cloned());
         let loc = location_note(label);
         if !loc.is_empty() {
             res.notes.insert(0, loc);

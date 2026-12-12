@@ -379,6 +379,12 @@ pub fn dll_finding_is_memory(f: &DllFinding) -> bool {
         .any(|m| w.contains(m))
 }
 
+/// Bulgunun kaynağı çalışan Minecraft (javaw) mı: bellek izi ya da javaw'a yüklü / gizli /
+/// boşaltılmış modül. String Scanner sayfası bunları "stringin geldiği yer" olarak gösterir.
+pub fn dll_finding_in_javaw(f: &DllFinding) -> bool {
+    dll_finding_is_memory(f) || katla(&f.r#where).to_uppercase().contains("JAVAW")
+}
+
 pub fn dll_tool_path() -> String {
     self_exe_path()
 }

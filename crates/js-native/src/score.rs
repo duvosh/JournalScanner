@@ -248,18 +248,30 @@ pub fn decide(a: &mut Analysis) {
         why = "hile kanıtı yok".to_string();
     }
     let mut why = why;
+    // İsimden bağımsız işlev/yapı kanıtı (behave.rs): adlar değişse de karar düşmez.
+    if a.nb_level >= 3 && v != Verdict::Tool {
+        if v == Verdict::Confirmed {
+            why = format!("{} [ayrıca: {}]", a.nb_why, why);
+        } else {
+            why = a.nb_why.clone();
+        }
+        v = Verdict::Confirmed;
+    } else if a.nb_level == 2 && v != Verdict::Tool && v < Verdict::Suspect {
+        v = Verdict::Suspect;
+        why = a.nb_why.clone();
+    }
     let names = a.cat_labels[C_CLIENT_A as usize].len() as i32
         + a.cat_labels[C_CLIENT_B as usize].len() as i32
         + k
         + a.cat_labels[C_MOD_WEAK as usize].len() as i32;
-    if v != Verdict::Tool && !a.jvm_cap && names >= 12 {
+    if v != Verdict::Tool && !a.jvm_cap && names >= 12 && a.nb_level == 0 {
         v = Verdict::Tool;
         why = format!(
             "{} farklı hile adı/modül adı içeriyor ve JVM bağlantısı yok: imza listesi/analiz aracı (hile değil)",
             names
         );
     }
-    if exe_only && v >= Verdict::Suspect && !a.jvm_cap && !(fam_w >= 100 || a.pdb_family) {
+    if exe_only && v >= Verdict::Suspect && !a.jvm_cap && !(fam_w >= 100 || a.pdb_family) && a.nb_level == 0 {
         v = Verdict::Info;
         why = "EXE ve JVM bağlantısı yok: analiz aracı/yükleyici olabilir (hile DLL'i değil)".to_string();
     }

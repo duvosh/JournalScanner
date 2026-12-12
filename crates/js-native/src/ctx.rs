@@ -1026,6 +1026,9 @@ pub fn where_text(f: &Finding) -> String {
     if has("HEAP KÜMESİ") {
         w.push("javaw heap'inde hile stringleri");
     }
+    if has("BELLEKTE HİLE SINIFI") {
+        w.push("javaw belleğinde hile davranışlı Java sınıfı (dosyasız / uzaktan yüklenmiş olabilir)");
+    }
     if has("JVM AJANI") {
         w.push("JVM ajanı olarak yüklenmiş");
     }
