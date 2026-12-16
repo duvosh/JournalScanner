@@ -7,6 +7,7 @@ use js_core::client::ClientResult;
 use js_core::devices::DeviceResult;
 use js_core::disk::{DiskResult, DiskScanner, DiskStats};
 use js_core::dllscan::DllScanResult;
+use js_core::envscan::EnvScan;
 use js_core::events::EventResult;
 use js_core::jar::ScanResult;
 use js_core::journal::JournalScan;
@@ -81,6 +82,7 @@ pub enum Msg {
     Dll(Box<DllScanResult>),
     Browser(Box<BrowserScan>),
     Journal(Box<JournalScan>),
+    Env(Box<EnvScan>),
     Disk(Box<(DiskResult, Report)>),
 }
 
@@ -292,10 +294,11 @@ impl App {
             (self.log_running, "Log taraması"),
             (self.dev_running, "Bluetooth / USB taraması"),
             (self.client_running, "Aktif Client taraması"),
-            (self.disk_running, "Disk taraması"),
+            (self.disk_running, "Genel tarama"),
             (self.dll_running, "DLL / String taraması"),
             (self.brow_running, "Tarayıcı geçmişi taraması"),
             (self.jrnl_running, "Journal geçmişi taraması"),
+            (self.env_running, "Diğer hesap / sanal ortam taraması"),
         ]
         .into_iter()
         .filter_map(|(r, n)| r.then_some(n))
@@ -333,6 +336,7 @@ impl App {
             Page::Dll | Page::Str => self.dll_running,
             Page::Brow => self.brow_running,
             Page::Jrnl => self.jrnl_running,
+            Page::Env => self.env_running,
         }
     }
 
@@ -348,6 +352,7 @@ impl App {
             Page::Dll | Page::Str => self.has_dll,
             Page::Brow => self.has_browser,
             Page::Jrnl => self.has_journal,
+            Page::Env => self.has_env,
         }
     }
 
@@ -358,7 +363,15 @@ impl App {
     pub fn has_stop(&self, p: Page) -> bool {
         matches!(
             p,
-            Page::Disk | Page::Client | Page::Pf | Page::Evt | Page::Dll | Page::Str | Page::Brow | Page::Jrnl
+            Page::Disk
+                | Page::Client
+                | Page::Pf
+                | Page::Evt
+                | Page::Dll
+                | Page::Str
+                | Page::Brow
+                | Page::Jrnl
+                | Page::Env
         )
     }
 
@@ -374,6 +387,7 @@ impl App {
             Page::Dll | Page::Str => self.start_dll_scan(),
             Page::Brow => self.start_browser_scan(),
             Page::Jrnl => self.start_journal_scan(),
+            Page::Env => self.start_env_scan(),
         }
     }
 
@@ -385,6 +399,7 @@ impl App {
             Page::Dll | Page::Str => self.dll_stop.set(),
             Page::Brow => self.brow_stop.set(),
             Page::Jrnl => self.jrnl_stop.set(),
+            Page::Env => self.env_stop.set(),
             _ => return,
         }
         self.set_foot("Durduruluyor...", 'x');
@@ -400,6 +415,7 @@ impl App {
         self.start_dll_scan();
         self.start_browser_scan();
         self.start_journal_scan();
+        self.start_env_scan();
         self.set_foot("", 'n');
     }
 
@@ -446,7 +462,7 @@ impl App {
                     self.lbl_disk = (txt, 'n');
                     self.nav_set_now(Page::Disk, &format!("» {}", crate::app::fmt_n(files)), 'i');
                     if self.running_count() <= 1 {
-                        self.status_title = (format!("Disk taraması  -  {} dosya, {} bulgu", files, flagged), 'x');
+                        self.status_title = (format!("Genel tarama  -  {} dosya, {} bulgu", files, flagged), 'x');
                         let d = if cur.chars().count() > 123 {
                             format!("...{}", utail(&cur, 120))
                         } else {
@@ -473,6 +489,7 @@ impl App {
                 Msg::Dll(r) => self.on_dll(*r),
                 Msg::Browser(r) => self.on_browser(*r),
                 Msg::Journal(r) => self.on_journal(*r),
+                Msg::Env(r) => self.on_env(*r),
                 Msg::Disk(b) => {
                     let (d, rep) = *b;
                     self.on_disk(d, rep);
@@ -808,6 +825,45 @@ impl App {
         );
     }
 
+    fn on_env(&mut self, r: EnvScan) {
+        self.env_running = false;
+        let (ran, err, verdict) = (r.ran, r.error.clone(), r.verdict.clone());
+        let st = format!(
+            "{} ortam · {} klasör · {} dosya · {} kesin · {} yasaklı · {} şüpheli · {} bilgi · Karar: {}",
+            r.envs.len(),
+            r.roots.len(),
+            r.files,
+            r.kesin,
+            r.yasakli,
+            r.supheli,
+            r.info,
+            goster(&verdict)
+        );
+        self.env = r;
+        self.has_env = true;
+        guard_ui(|| self.render_env());
+        let (st, col) = if !ran && !err.is_empty() {
+            (err.clone(), 'k')
+        } else {
+            (st, verdict_tag(&verdict))
+        };
+        self.lbl_env = (st, col);
+        let desc = if ran {
+            format!("Karar: {}", goster(&verdict))
+        } else {
+            err.clone()
+        };
+        self.done_status("Diğer hesap / sanal ortam taraması tamam", desc);
+        self.set_foot(
+            if ran {
+                "Diğer hesap / sanal ortam taraması tamam.".to_string()
+            } else {
+                err
+            },
+            col,
+        );
+    }
+
     fn on_disk(&mut self, d: DiskResult, rep: Report) {
         let sel_path = {
             let l = &self.ld[Page::Disk.idx()];
@@ -840,8 +896,8 @@ impl App {
             n += guard_ui(|| js_core::learn::learn_from_result(r, "Disk Taramasi")).unwrap_or(0);
         }
         self.learn_commit(n, "disk");
-        self.set_foot("Disk taraması tamam.", 't');
-        self.done_status(&format!("Disk taraması bitti - karar: {}", goster(&v)), String::new());
+        self.set_foot("Genel tarama tamam.", 't');
+        self.done_status(&format!("Genel tarama bitti - karar: {}", goster(&v)), String::new());
     }
 
     pub fn start_mod_scan(&mut self) {
@@ -1004,6 +1060,28 @@ impl App {
         });
     }
 
+    pub fn start_env_scan(&mut self) {
+        if self.env_running {
+            return;
+        }
+        self.env_running = true;
+        self.env_stop.clear();
+        self.nav_set_now(Page::Env, "» taranıyor", 'i');
+        self.lbl_env = (String::new(), 'n');
+        self.phase("Diğer hesap / sanal ortam taraması başladı");
+        let tx = self.tx.clone();
+        let stop = self.env_stop.clone();
+        spawn16(move || {
+            let prog = |m: &str| tx.send(Msg::Desc(uslice(m, 150)));
+            let r =
+                guarded(|| js_core::envscan::scan_envs(Some(&prog), Some(stop.clone()))).unwrap_or_else(|e| EnvScan {
+                    error: format!("Diğer hesap / sanal ortam tarama hatası: {}", e),
+                    ..Default::default()
+                });
+            tx.send(Msg::Env(Box::new(r)));
+        });
+    }
+
     pub fn start_disk_scan(&mut self) {
         if self.disk_running {
             return;
@@ -1022,10 +1100,11 @@ impl App {
         };
         self.disk_t0 = Some(std::time::Instant::now());
         self.lbl_disk = (String::new(), 'n');
-        self.phase("Disk taraması başladı");
+        self.phase("Genel tarama başladı");
         let full = self.disk_full;
         let tx = self.tx.clone();
         let stop = self.disk_stop.clone();
+        let istop = self.disk_stop.clone();
         spawn16(move || {
             let r = guarded(|| {
                 let roots = js_core::disk::default_roots(if full { "full" } else { "user" });
@@ -1049,7 +1128,14 @@ impl App {
                 ds.set_on_found(Box::new(move |r: &ScanResult| {
                     ftx.send(Msg::DiskFound(Box::new(r.clone())));
                 }));
-                ds.run()
+                let mut d = ds.run();
+                if !d.stopped {
+                    tx.send(Msg::Nav(Page::Disk, "» bütünlük analizi".into(), 'i'));
+                    let itx = tx.clone();
+                    let iprog = move |m: &str| itx.send(Msg::Desc(uslice(m, 150)));
+                    d.integrity = js_core::forensic::scan_integrity(Some(&iprog), Some(&istop));
+                }
+                d
             });
             let d = r.unwrap_or_else(|e| DiskResult {
                 error: e,

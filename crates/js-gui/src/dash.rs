@@ -105,6 +105,7 @@ impl App {
             Page::Disk,
             Page::Brow,
             Page::Jrnl,
+            Page::Env,
         ]
         .iter()
         .filter(|&&p| self.has_data(p))
@@ -119,7 +120,7 @@ impl App {
             None => ("Henüz tarama yapılmadı", theme::FAINT, Icon::Shield),
         };
         let sub = if self.verdict.is_some() {
-            let mut s = format!("{} / 9 kategori tarandı  ·  {} bulgu", scanned, found);
+            let mut s = format!("{} / 10 kategori tarandı  ·  {} bulgu", scanned, found);
             if running > 0 {
                 s += &format!("  ·  {} tarama sürüyor", running);
             }

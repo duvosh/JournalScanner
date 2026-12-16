@@ -44,7 +44,7 @@ mod memscan;
 #[cfg(windows)]
 mod phases;
 #[cfg(windows)]
-mod winutil;
+pub mod winutil;
 
 #[cfg(windows)]
 pub fn run(args: Vec<String>) -> i32 {

@@ -149,6 +149,8 @@ impl App {
             Page::Disk => {
                 if let Some(n) = iid.strip_prefix('L') {
                     &self.disk_live.get(n.parse::<usize>().ok()?)?.file
+                } else if iid.starts_with('I') {
+                    &self.disk.integrity.hits.iter().find(|h| h.id == iid)?.path
                 } else {
                     &self
                         .disk
@@ -158,6 +160,13 @@ impl App {
                 }
             }
             Page::Dll | Page::Str => &self.dll.findings.iter().find(|f| f.id == iid)?.path,
+            Page::Env => {
+                if let Some(n) = iid.strip_prefix('R') {
+                    &self.env.results.get(n.split('.').next()?.parse::<usize>().ok()?)?.file
+                } else {
+                    &self.env.envs.iter().find(|h| h.id == iid)?.path
+                }
+            }
             _ => return None,
         };
         (!path.is_empty() && !path.contains(" !/ ")).then_some(path)
@@ -179,6 +188,10 @@ impl App {
                 if let Some(n) = iid.strip_prefix('L') {
                     return self.disk_live.get(n.parse::<usize>().ok()?).and_then(real);
                 }
+                if iid.starts_with('I') {
+                    let h = self.disk.integrity.hits.iter().find(|h| h.id == iid)?;
+                    return std::path::Path::new(&h.path).is_file().then(|| (h.path.clone(), None));
+                }
                 let i: usize = iid.split('.').next()?.parse().ok()?;
                 self.disk.results.get(i).and_then(|r| real(r.as_ref()))
             }
@@ -188,6 +201,17 @@ impl App {
                     return None;
                 }
                 Some((f.path.clone(), Some(dll_as_result(f))))
+            }
+            Page::Env => {
+                if let Some(n) = iid.strip_prefix('R') {
+                    return self
+                        .env
+                        .results
+                        .get(n.parse::<usize>().ok()?)
+                        .and_then(|r| real(r.as_ref()));
+                }
+                let h = self.env.envs.iter().find(|h| h.id == iid)?;
+                std::path::Path::new(&h.path).is_file().then(|| (h.path.clone(), None))
             }
             _ => None,
         }
@@ -246,6 +270,27 @@ impl App {
                     .map(js_core::journal::journal_hit_lines)
                     .unwrap_or_else(|| js_core::journal::journal_overview_lines(&self.journal)),
             ),
+            Page::Env => {
+                if let Some(n) = iid.strip_prefix('R') {
+                    let i: usize = n.split('.').next().unwrap_or("").parse().unwrap_or(usize::MAX);
+                    return self.env.results.get(i).map(|r| {
+                        let mut l = vec![format!(
+                            "Ortam: {}",
+                            self.env.result_labels.get(i).cloned().unwrap_or_default()
+                        )];
+                        l.extend(rep::mod_lines(r, ""));
+                        l
+                    });
+                }
+                Some(
+                    self.env
+                        .envs
+                        .iter()
+                        .find(|h| h.id == iid)
+                        .map(|h| h.detail.clone())
+                        .unwrap_or_else(|| js_core::envscan::env_overview_lines(&self.env)),
+                )
+            }
             Page::Dev => self.dev_detail(iid),
             Page::Disk => {
                 if let Some(n) = iid.strip_prefix('L') {
@@ -254,6 +299,15 @@ impl App {
                         .ok()
                         .and_then(|i| self.disk_live.get(i))
                         .map(|r| rep::mod_lines(r, ""));
+                }
+                if iid.starts_with('I') {
+                    return self
+                        .disk
+                        .integrity
+                        .hits
+                        .iter()
+                        .find(|h| h.id == iid)
+                        .map(|h| h.detail.clone());
                 }
                 let i: usize = iid.split('.').next().unwrap_or("").parse().unwrap_or(usize::MAX);
                 let nres = self.disk.results.len();
@@ -829,6 +883,57 @@ impl App {
         self.scan_nav(Page::Jrnl, ran, &err, [kesin, yasakli, supheli, info]);
     }
 
+    pub fn render_env(&mut self) {
+        let e = &self.env;
+        let mut rows = Vec::new();
+        for (i, r) in e.results.iter().enumerate() {
+            let lab = e.result_labels.get(i).cloned().unwrap_or_default();
+            rows.push(TRow::new(
+                format!("R{}", i),
+                "",
+                format!("[{}] {}", lab, short_label(&r.file)),
+                r.verdict.clone(),
+                r.file.clone(),
+                rank_tag(r.rank),
+            ));
+            for (j, a) in r.also_at.iter().enumerate() {
+                rows.push(TRow::new(
+                    format!("R{}.{}", i, j),
+                    format!("R{}", i),
+                    format!("└ kopya: {}", short_label(a)),
+                    r.verdict.clone(),
+                    a.clone(),
+                    rank_tag(r.rank),
+                ));
+            }
+        }
+        for h in &e.envs {
+            rows.push(TRow::new(
+                h.id.clone(),
+                "",
+                format!("[{}] {}", h.group, h.title),
+                h.verdict.clone(),
+                if h.path.is_empty() {
+                    h.reason.clone()
+                } else {
+                    h.path.clone()
+                },
+                h.tag,
+            ));
+        }
+        let first = rows.first().map(|r| r.iid.clone());
+        let (ran, err, kesin, yasakli, supheli, info) = (e.ran, e.error.clone(), e.kesin, e.yasakli, e.supheli, e.info);
+        self.set_rows(Page::Env, rows);
+        match first {
+            Some(id) => self.table_select(Page::Env, &id),
+            None => {
+                let l = js_core::envscan::env_overview_lines(&self.env);
+                self.fill(Page::Env, l)
+            }
+        }
+        self.scan_nav(Page::Env, ran, &err, [kesin, yasakli, supheli, info]);
+    }
+
     fn scan_nav(&mut self, p: Page, ran: bool, err: &str, c: [i32; 4]) {
         let [kesin, yasakli, supheli, info] = c;
         if !ran && !err.is_empty() {
@@ -992,10 +1097,14 @@ impl App {
         );
         let mut ranks: Vec<i32> = d.results.iter().map(|r| r.rank).collect();
         ranks.extend(std::iter::repeat_n(1, d.text_hits.len()));
+        ranks.extend(d.integrity.hits.iter().filter(|h| h.rank >= 1).map(|h| h.rank));
         let (txt, tag) = state_text(&ranks, "√ temiz");
         let mut c: BTreeMap<char, i32> = BTreeMap::from([('k', 0), ('y', 0), ('s', d.text_hits.len() as i32)]);
         for r in &d.results {
             *c.entry(rank_tag(r.rank)).or_insert(0) += 1;
+        }
+        for h in d.integrity.hits.iter().filter(|h| h.rank >= 1) {
+            *c.entry(rank_tag(h.rank)).or_insert(0) += 1;
         }
         c.remove(&'t');
         let mut rows = Vec::new();
@@ -1032,6 +1141,24 @@ impl App {
                 "SUPHELI",
                 h.file.clone(),
                 's',
+            ));
+        }
+        for h in &d.integrity.hits {
+            rows.push(TRow::new(
+                h.id.clone(),
+                "",
+                format!("[{}] {}", h.group, h.title),
+                if h.rank == 0 {
+                    "BILGI".to_string()
+                } else {
+                    h.verdict.clone()
+                },
+                if h.path.is_empty() {
+                    h.reason.clone()
+                } else {
+                    h.path.clone()
+                },
+                if h.rank == 0 { 'i' } else { h.tag },
             ));
         }
         let none = rows.is_empty();

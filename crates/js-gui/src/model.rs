@@ -14,9 +14,10 @@ pub enum Page {
     Str,
     Brow,
     Jrnl,
+    Env,
 }
 
-pub const PAGES: [Page; 12] = [
+pub const PAGES: [Page; 13] = [
     Page::Sum,
     Page::Mod,
     Page::Disk,
@@ -29,6 +30,7 @@ pub const PAGES: [Page; 12] = [
     Page::Str,
     Page::Brow,
     Page::Jrnl,
+    Page::Env,
 ];
 
 impl Page {
@@ -39,7 +41,7 @@ impl Page {
         match self {
             Page::Sum => "Özet",
             Page::Mod => "Mod Taraması",
-            Page::Disk => "Disk Taraması",
+            Page::Disk => "Genel Tarama",
             Page::Log => "Log Taraması",
             Page::Client => "Aktif Client",
             Page::Dev => "Bluetooth / USB",
@@ -49,6 +51,15 @@ impl Page {
             Page::Str => "String Scanner",
             Page::Brow => "Tarayıcı Geçmişi",
             Page::Jrnl => "Journal Geçmişi",
+            Page::Env => "Diğer Hesaplar / VM",
+        }
+    }
+    /// Sayfa başlığı (sekmeye girince görünen tam ad).
+    pub fn title(self) -> &'static str {
+        match self {
+            Page::Disk => "Genel Tarama (Disk Taraması)",
+            Page::Env => "Diğer Hesaplar / Sanal Ortam",
+            _ => self.name(),
         }
     }
     pub fn has_list(self) -> bool {
@@ -57,7 +68,7 @@ impl Page {
     pub fn heads(self) -> [&'static str; 3] {
         match self {
             Page::Mod => ["Mod dosyası", "Karar", "Konum"],
-            Page::Disk => ["Bulunan dosya", "Karar", "Konum"],
+            Page::Disk => ["Bulunan dosya / bütünlük bulgusu", "Karar", "Konum"],
             Page::Log => ["Log dosyası", "Karar", "Konum"],
             Page::Client => ["Süreç / bulgu", "Karar / durum", "Ayrıntı / yol"],
             Page::Dev => ["Aygıt", "Durum", "Tarih / ayrıntı"],
@@ -66,6 +77,7 @@ impl Page {
             Page::Str => ["Bellek izi (string kalıntısı)", "Karar", "Nerede (bellek bölgesi)"],
             Page::Brow => ["İndirme / ziyaret", "Karar", "Kaynak / dosya yolu"],
             Page::Jrnl => ["Dosya (eylem)", "Karar", "Konum"],
+            Page::Env => ["Bulgu / ortam", "Karar", "Konum"],
             _ => ["", "", ""],
         }
     }

@@ -13,6 +13,7 @@ use js_core::client::ClientResult;
 use js_core::devices::DeviceResult;
 use js_core::disk::DiskResult;
 use js_core::dllscan::DllScanResult;
+use js_core::envscan::EnvScan;
 use js_core::events::EventResult;
 use js_core::jar::ScanResult;
 use js_core::journal::JournalScan;
@@ -86,6 +87,7 @@ pub struct App {
     pub lbl_str: (String, char),
     pub lbl_brow: (String, char),
     pub lbl_jrnl: (String, char),
+    pub lbl_env: (String, char),
 
     pub has_mod: bool,
     pub mod_err: String,
@@ -113,6 +115,8 @@ pub struct App {
     pub has_browser: bool,
     pub journal: JournalScan,
     pub has_journal: bool,
+    pub env: EnvScan,
+    pub has_env: bool,
     pub full_report: String,
     pub disk_full_report: String,
     pub c_items: HashMap<String, CItem>,
@@ -128,12 +132,14 @@ pub struct App {
     pub dll_running: bool,
     pub brow_running: bool,
     pub jrnl_running: bool,
+    pub env_running: bool,
     pub disk_stop: Arc<StopFlag>,
     pub client_stop: Arc<StopFlag>,
     pub app_stop: Arc<StopFlag>,
     pub dll_stop: Arc<StopFlag>,
     pub brow_stop: Arc<StopFlag>,
     pub jrnl_stop: Arc<StopFlag>,
+    pub env_stop: Arc<StopFlag>,
     pub shot: crate::shot::Shot,
     pub dev_select: bool,
 }
@@ -183,6 +189,7 @@ impl App {
             lbl_str: (String::new(), 'n'),
             lbl_brow: (String::new(), 'n'),
             lbl_jrnl: (String::new(), 'n'),
+            lbl_env: (String::new(), 'n'),
             has_mod: false,
             mod_err: String::new(),
             mod_dirs: Vec::new(),
@@ -210,6 +217,8 @@ impl App {
             has_browser: false,
             journal: JournalScan::default(),
             has_journal: false,
+            env: EnvScan::default(),
+            has_env: false,
             full_report: String::new(),
             disk_full_report: String::new(),
             c_items: HashMap::new(),
@@ -224,12 +233,14 @@ impl App {
             dll_running: false,
             brow_running: false,
             jrnl_running: false,
+            env_running: false,
             disk_stop: Arc::new(StopFlag::new()),
             client_stop: Arc::new(StopFlag::new()),
             app_stop: Arc::new(StopFlag::new()),
             dll_stop: Arc::new(StopFlag::new()),
             brow_stop: Arc::new(StopFlag::new()),
             jrnl_stop: Arc::new(StopFlag::new()),
+            env_stop: Arc::new(StopFlag::new()),
             shot: crate::shot::Shot::from_env(),
             dev_select: std::env::var_os("JS_GUI_SELECT").is_some(),
         };
@@ -374,6 +385,13 @@ impl App {
                 }
             }
         }
+        if self.has_env {
+            data += "\n\n";
+            for l in js_core::envscan::env_report_lines(&self.env) {
+                data += &l;
+                data += "\n";
+            }
+        }
         let bicim = crate::export::Bicim::uzantidan(&path);
         let path = if path.extension().is_none() {
             path.with_extension("html")
@@ -397,7 +415,7 @@ impl App {
                 .iter()
                 .filter(|p| p.has_list())
                 .map(|p| crate::export::Sekme {
-                    ad: p.name(),
+                    ad: p.title(),
                     basliklar: p.heads(),
                     satirlar: &self.ld[p.idx()].rows,
                 })
@@ -471,9 +489,10 @@ impl App {
                     ("Bluetooth / USB", Page::Dev),
                     ("Prefetch + Olay Görüntüleyicisi", Page::Pf),
                     ("DLL / Yerel Modül + String Scanner", Page::Dll),
-                    ("Disk", Page::Disk),
+                    ("Genel Tarama (Disk Taraması)", Page::Disk),
                     ("Tarayıcı geçmişi", Page::Brow),
                     ("Journal geçmişi", Page::Jrnl),
+                    ("Diğer hesaplar / sanal ortam", Page::Env),
                 ] {
                     if ui.add_enabled(!self.is_running(p), egui::Button::new(ad)).clicked() {
                         self.show_page(p);
@@ -853,7 +872,7 @@ impl App {
                     )
                 })
                 .inner;
-            r.on_hover_text("Bellek, olay günlüğü ve disk taramaları için yönetici izni gerekir.");
+            r.on_hover_text("Bellek, olay günlüğü, genel tarama ve diğer hesap taramaları için yönetici izni gerekir.");
         }
     }
 
@@ -864,6 +883,7 @@ impl App {
             Page::Str => &self.lbl_str,
             Page::Brow => &self.lbl_brow,
             Page::Jrnl => &self.lbl_jrnl,
+            Page::Env => &self.lbl_env,
             _ => return ("", 'n'),
         };
         (s.as_str(), *t)
@@ -910,7 +930,7 @@ impl App {
         let controls = !empty || self.is_running(p);
         ui.horizontal(|ui| {
             widgets::title_icon(ui, page_icon(p));
-            ui.label(RichText::new(p.name()).font(theme::sb(21.0)).color(theme::TEXT));
+            ui.label(RichText::new(p.title()).font(theme::sb(21.0)).color(theme::TEXT));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| match p {
                 Page::Disk => {
                     self.scan_controls(ui, p);
@@ -1409,6 +1429,7 @@ impl eframe::App for App {
                 &self.dll_stop,
                 &self.brow_stop,
                 &self.jrnl_stop,
+                &self.env_stop,
                 &self.app_stop,
             ] {
                 s.set();

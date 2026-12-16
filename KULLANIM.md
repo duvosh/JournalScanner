@@ -75,7 +75,7 @@ Sol menüden bir kategori seçin (örneğin **Mod Taraması**) ve sayfanın üst
 
 - **Oyun açıkken tarayın.** Aktif Client, DLL ve String Scanner taramaları çalışan oyuna bakar. Oyun kapalıysa bu taramalar bir şey bulamaz.
 - **Sonuçlar bekletmez.** Bir şey bulunduğu anda listede görünür; taramanın bitmesini beklemeniz gerekmez.
-- **Disk taraması uzun sürebilir.** Diskteki her dosyanın içine baktığı için, dosya sayısına göre birkaç dakikadan yarım saate kadar sürebilir. Ekranda kaç dosya tarandığı ve **tahmini kalan süre** yazar. İsterseniz **"Durdur"** ile kesebilirsiniz. Daha kısa bir tarama için **"Hızlı (kullanıcı klasörleri)"** seçeneğini kullanın.
+- **Genel Tarama (eski adı: Disk Taraması) uzun sürebilir.** Diskteki her dosyanın içine baktığı için, dosya sayısına göre birkaç dakikadan yarım saate kadar sürebilir. Ekranda kaç dosya tarandığı ve **tahmini kalan süre** yazar. İsterseniz **"Durdur"** ile kesebilirsiniz. Daha kısa bir tarama için **"Hızlı (kullanıcı klasörleri)"** seçeneğini kullanın.
 
 ---
 
@@ -100,7 +100,13 @@ Sol menüden bir kategori seçin (örneğin **Mod Taraması**) ve sayfanın üst
 ## 7. Her tarama ne yapar?
 
 - **Mod Taraması:** Minecraft'ın `mods` klasörlerindeki dosyaları inceler. Karartılmış (obfuscated) modlarda şifreli metinler güvenli sanal makinede çözülüp taramaya katılır; kod inceleme ekranındaki çözme gücü taramada da kullanılır. Prism, MultiMC, CurseForge, Modrinth, Lunar, Feather, Badlion gibi başlatıcıların klasörlerini kendisi bulur.
-- **Disk Taraması:** Bütün diskte gizlenmiş hile dosyası arar. Adı değiştirilmiş, arşivin (zip, rar, 7z...) içine konmuş ya da başka bir dosyanın içine gömülmüş olsa da bulur.
+- **Genel Tarama (eski adı: Disk Taraması):** Bütün diskte gizlenmiş hile dosyası arar. Adı değiştirilmiş, arşivin (zip, rar, 7z...) içine konmuş ya da başka bir dosyanın içine gömülmüş olsa da bulur. Dosya taraması bitince **Bütünlük Analizi** çalışır (listede `[Kütüphane bütünlüğü]`, `[Java (JRE) bütünlüğü]` ... satırları):
+  - **Oyun kütüphaneleri:** Minecraft / Fabric / Forge kütüphaneleri ve oyun jar'ı, başlatıcının sürüm dosyasındaki **SHA1** ile karşılaştırılır. Tutmayan dosya "Değiştirilmiş oyun dosyası" olur: içeriğinde hile varsa içeriğin kararı (KESİN / YASAKLI), yoksa ŞÜPHELİ. Yalnızca beklenenden küçük ve açılamayan dosya "yarım inmiş" (BİLGİ) sayılır; içerik her durumda önce taranır.
+  - **Native DLL'ler:** Oyunun çıkardığı `glfw.dll`, `lwjgl.dll`, `OpenAL.dll` ... oyunun kendi native jar'larındaki orijinallerle karşılaştırılır. Aynı klasördeki diğer DLL'ler birebir orijinalken biri farklıysa ŞÜPHELİ, içeriği hileyse KESİN.
+  - **Java (JRE):** Başlatıcının Java'sı kendi dosya listesiyle (SHA1) doğrulanır; değiştirilmiş ya da kurulumdan sonra eklenmiş DLL / jar yakalanır. Dosya listesi olmayan Java'da imzasız ve sonradan değişmiş dosyaya bakılır. `JAVA_TOOL_OPTIONS` / `_JAVA_OPTIONS` / `JDK_JAVA_OPTIONS` ile tüm Java programlarına eklenen ajanlar ve başlatıcı profillerindeki `-javaagent` / `-Xbootclasspath` argümanlarının içeriği taranır; ajan dosyası tarama öncesi silinmişse ŞÜPHELİ.
+  - **Java çökme kayıtları (`hs_err_pid*.log`):** Çökme anında oyunda yüklü olan ajanlar ve DLL'ler okunur; hâlâ duranların içeriği taranır, silinmiş olanlar listelenir.
+  - **Adı değiştirilmiş Java:** Minecraft `java.exe` / `javaw.exe` olmayan bir süreçte ya da adı değiştirilmiş bir Java motoruyla çalışıyorsa yakalanır. Java motoru **adından değil** `JNI_CreateJavaVM` dışa aktarımından tanınır; Minecraft da LWJGL yerel kodundan. İmzasız program ŞÜPHELİ, imzalı başlatıcı BİLGİ. DLL / String Scanner da bu süreçleri artık hedef alır.
+  - **Çekirdek sürücüleri:** Hiç imzası olmayan yüklü sürücü, test imzası modu / sürücü imza denetiminin kapatılması ve kullanıcı klasöründen imzasız sürücü kurulumu ŞÜPHELİ. Kötüye kullanılabilen bilinen sürücüler (dosyanın **içindeki** özgün addan tanınır) ve CPU-Z / HWiNFO gibi araçların geçici sürücüleri yalnızca BİLGİ.
 - **Log Taraması:** Minecraft'ın son günlerdeki kayıt dosyalarına bakar. Hangi modlarla oynandığını oradan çıkarır. Logdaki her mod kimliği için jar'ın nerede olduğunu bulur; oyunun klasöründe yoksa (silinmiş / taşınmış) cihazın geri kalanında (Masaüstü, İndirilenler, Belgeler, geçici klasör, başlatıcı klasörleri) **aynı kimlikli kopyaları** arar ve onların kodunu da tarar. Kopya hile / yasaklı / şüpheli çıkarsa log satırı da işaretlenir ("Nereden" ve "Cihazdaki aynı kimlikli kopyalar" satırları).
   - Arama **tüm sürücülerde** yapılır (Geri Dönüşüm Kutusu dahil) ve jar'ın **içeriğine** bakar: uzantısı değiştirilmiş jar'lar (`notes.png` gibi) ve zip / modpack / başka bir jar'ın **içine saklanmış** jar'lar da bulunur.
   - Oyunun klasöründeki jar **log tarihinden sonra değiştirilmişse** (oynadıktan sonra temiz sürümle değiştirilmiş olabilir) aynı arama yine yapılır; klasördeki dosya temiz ama birebir aynı kimlikli kopya hileyse log işaretlenir.
@@ -115,12 +121,21 @@ Sol menüden bir kategori seçin (örneğin **Mod Taraması**) ve sayfanın üst
   - **Ayar yazılarının anlattığı işlev:** Modül adı "Drift Lock" ya da "Pulse Gate" olsa bile ayar yazıları ("Reaction (ms)", "Skip teammates", "Sword / Axe only", "Hit Window") işlevi ele verir.
   - **Uzaktan sınıf yükleyici:** İçinde Java sınıfı olmayan, internetten aldığı sınıfları oyuna tanımlayan DLL / EXE (VDS / webhook'tan çekilen sınıflar).
   - **Şifreli stringler:** Hile stringlerini (Java'ya bağlanma adı, Minecraft sınıf / metot adları, menü yazıları) şifreleyip çalışırken çözüyorsa, tarayıcı o çözme kodunu **sanal olarak** yürütür (dosya asla çalıştırılmaz) ve düz metni okur. Şifreleme şekli ne olursa olsun anahtar kodun içindeyse çözülür. Minecraft'ın iç adlarını şifreleyip saklayan ve Java'ya bağlanan DLL **KESİN HİLE** sayılır. Kod incelemede "ŞİFRESİ ÇÖZÜLEN STRINGLER" bölümünde her ad gerçek karşılığıyla (ör. `class_746` = ClientPlayerEntity) gösterilir.
-  - Aynı kontrol Disk Taraması, Journal ve Tarayıcı indirmeleri ile mod jar'larının içindeki DLL'ler için de yapılır.
+  - Aynı kontrol Genel Tarama, Journal ve Tarayıcı indirmeleri ile mod jar'larının içindeki DLL'ler için de yapılır.
 - **String Scanner:** Oyunun belleğinde kalan hile izlerini arar. Sohbette yazılan hile isimleri sayılmaz, sadece hilenin kendisinden kalan izler sayılır. Ayrıca:
   - Bellekte bulunan **Java sınıf baytlarını** adına değil **davranışına** göre inceler. Diske hiç yazılmadan internetten / VDS'den çekilip yüklenen sınıflar da böyle yakalanır ("BELLEKTE HİLE SINIFI"). Sınıf Java dışından (bir DLL'den) tanımlanmışsa KESİN, Java yığınındaysa ŞÜPHELİ yazar; Mod Taraması o sınıfı içeren bir dosya bulmadıysa sınıf dosyasız yüklenmiştir.
   - Dosyasız bellekte çalışan thread'leri (unbacked thread) ve stringlerin geldiği, javaw'a yüklü DLL'leri de listeler; her DLL'in dosyası tam analizden geçer.
 - **Tarayıcı Geçmişi:** İnternetten indirilen dosyaları kontrol eder. **Şifrelerinize ve çerezlerinize dokunmaz.** Listede önce işaretli satırlar (hile / yasaklı / şüpheli içerikli indirme, hile sitesi, hile indirilen site), sonra **tüm indirmeler** ve **ziyaret edilen tüm siteler** (site başına bir satır, son ziyarete göre) gösterilir. İşaretsiz satırlar yalnızca ekranda görünür; kaydedilen rapora yazılmaz.
-- **Journal Geçmişi:** Windows'un dosya değişiklik kaydına bakar. Yakın zamanda silinen ya da adı değiştirilen hile dosyalarını yakalar.
+- **Journal Geçmişi:** Windows'un dosya değişiklik kaydına bakar. Yakın zamanda silinen ya da adı değiştirilen hile dosyalarını yakalar. Ayrıca:
+  - **Çalıştırma geçmişi:** BAM (tüm hesaplar), UserAssist, MUICache, Uyumluluk Yardımcısı, PCA (Windows 11), atlama listeleri ve ShellBags okunur. Bu kayıtlardaki dosya hâlâ duruyorsa **içeriği** taranır (hileyse kararı içerik verir). Son 30 günde çalıştırılıp silinmiş dosyalar ve açılıp silinmiş klasörler BİLGİ olarak listelenir (adlar karar vermez).
+  - **İz silme:** Sistem sürücüsünün USN günlüğünün silinip yeniden oluşturulması ya da kapatılması, olay günlüğünün temizlenmesi (Sistem 104 / Güvenlik 1102), Prefetch klasörünün temizlenmesi ve kısa sürede **toplu** silinen Prefetch / Son kullanılanlar / Minecraft log kayıtları ŞÜPHELİ. Prefetch'in kapalı olması ve az sayıda silme BİLGİ (optimizasyon araçları ve Windows da yapar). Minecraft'ın kendi log sıkıştırması sayılmaz.
+  - AmCache ve SRUM veritabanları Windows tarafından kilitli tutulduğu için okunmaz.
+- **Diğer Hesaplar / VM (yeni):** Hilenin bu hesap yerine başka bir yerde tutulmasını yakalar:
+  - **Başka Windows hesapları:** Her hesabın klasörü Genel Tarama motoruyla taranır, Minecraft logları (son 30 gün) Log Taraması motoruyla incelenir; o hesapta kullanılan Minecraft adları ve girilen sunucular yazılır. Ortak `Public` klasörü de taranır.
+  - **WSL:** Kurulu Linux dağıtımları; WSL1 dosyaları ve çalışan WSL2 dağıtımının ev klasörleri taranır.
+  - **Sanal makineler:** VirtualBox, VMware, Hyper-V makineleri ve **paylaşılan klasörleri** (içerik taranır).
+  - **Sandbox:** Sandboxie kutuları ve Windows Sandbox (`.wsb`) eşlenen klasörleri taranır.
+  - Bu ortamların varlığı yalnızca BİLGİ'dir; karar içerikten ve loglardan gelir. Sanal disklerin (vdi / vmdk / vhdx) içi okunmaz. Başka hesapların klasörleri için programı **yönetici olarak** çalıştırın.
 
 ---
 
@@ -139,7 +154,7 @@ Alt paneldeki her bulgunun altında şunlar yazar:
 
 ### Kodu incele (Java decompiler)
 
-Mod Tarama, Disk Taraması ve DLL / String Scanner sayfalarında alt panelin üstündeki **Kodu incele** düğmesi, seçili dosyayı JD-GUI / Recaf benzeri bir pencerede açar:
+Mod Tarama, Genel Tarama, Diğer Hesaplar / VM ve DLL / String Scanner sayfalarında alt panelin üstündeki **Kodu incele** düğmesi, seçili dosyayı JD-GUI / Recaf benzeri bir pencerede açar:
 
 - **Sol liste, iki görünüm:**
   - **Önem sırası:** Dosyanın içindeki tüm sınıflar, gömülü jar'lar, DLL'ler ve dosyalar önem sırasına göre gruplanır: önce **Kesin hile** (kırmızı), sonra **Yasaklı** (turuncu), **Şüpheli** (sarı), **Bilgi** (mavi), sonra **Bağlantılı sınıflar** (mor), en altta işaretsizler. Her öğenin altında onu işaretleten bulgunun adı, yanında paketi yazar. İşaretsizler türe göre ayrılır: Dosyanın kendisi, Java sınıfları, İç jar'lar, DLL / EXE, Yapılandırma (JSON, manifest), Resim ve ses, Diğer dosyalar. Başlığa tıklayınca grup açılır / kapanır. (Bu ayrım yalnızca görünüm içindir; tarama kararı her zaman içeriğe bakar.)
@@ -187,7 +202,7 @@ Hayır. Program sadece okur.
 Hayır. İnternet bağlantısı kullanmaz. Rapor yalnızca siz kaydederseniz oluşur.
 
 **Tarama ne kadar sürer?**
-Disk taraması hariç her şey genelde bir iki dakikada biter. Disk taraması dosya sayısına bağlıdır; ekranda tahmini süre yazar.
+Genel Tarama ve Diğer Hesaplar / VM hariç her şey genelde bir iki dakikada biter. Bu ikisi dosya sayısına bağlıdır; ekranda tahmini süre yazar.
 
 **Program kapandı ya da dondu, ne yapmalıyım?**
 Programın yanında (ya da `%TEMP%` klasöründe) **`JournalScanner_hata_raporu.txt`** adında bir dosya oluşur. Bu dosyayı geliştiriciye gönderin. İçinde kişisel bilgi yoktur, sadece hatanın nerede olduğu yazar.

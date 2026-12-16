@@ -411,7 +411,7 @@ pub fn build_report(
 }
 
 pub fn disk_verdict(d: &DiskResult) -> String {
-    let mut rank = 0;
+    let mut rank = d.integrity.rank();
     for r in &d.results {
         rank = rank.max(r.rank);
     }
@@ -437,7 +437,21 @@ pub fn text_hit_lines(h: &TextHit, indent: &str) -> StrList {
     ]
 }
 
+pub const INTEGRITY_TITLE: &str =
+    "BÜTÜNLÜK ANALİZİ (oyun kütüphaneleri, Java, Java çökme kayıtları, Java süreçleri, çekirdek sürücüleri)";
+
+/// Genel Tarama (Disk Taraması) metni: dosya taraması + bütünlük bölümü.
 pub fn disk_lines(d: &DiskResult) -> StrList {
+    let mut l = disk_file_lines(d);
+    if d.integrity.ran {
+        l.push(String::new());
+        l.push("=".repeat(78));
+        l.extend(crate::forensic::forensic_report_lines(INTEGRITY_TITLE, &d.integrity));
+    }
+    l
+}
+
+fn disk_file_lines(d: &DiskResult) -> StrList {
     let st = &d.stats;
     let mut l: StrList = vec![
         format!("  Taranan konumlar : {}", join(&d.roots, ", ")),
@@ -533,17 +547,17 @@ pub fn build_disk_report(d: &DiskResult) -> Report {
     let eq = "=".repeat(78);
     let mut l: StrList = vec![
         eq.clone(),
-        format!("{APP_TITLE} - DİSK TARAMASI"),
+        format!("{APP_TITLE} - GENEL TARAMA (DİSK TARAMASI)"),
         format!("Tarih: {}", fmt_local(now_epoch(), "%Y-%m-%d %H:%M:%S")),
         eq,
         String::new(),
-        format!("DİSK KARARI : {}", goster_buyuk(&rep.verdict)),
+        format!("GENEL TARAMA KARARI : {}", goster_buyuk(&rep.verdict)),
         String::new(),
     ];
     l.extend(disk_lines(d));
     rep.full = join(&l, "\n");
     let mut s: StrList = vec![
-        format!("DİSK KARARI: {}", goster_buyuk(&rep.verdict)),
+        format!("GENEL TARAMA KARARI: {}", goster_buyuk(&rep.verdict)),
         format!(
             "{} dosya tarandı, {} arşiv bellekte açıldı",
             d.stats.files, d.stats.archives
@@ -563,6 +577,10 @@ pub fn build_disk_report(d: &DiskResult) -> Report {
                 s.push(format!("  - iç arşiv: {} [{}]", sub.name, goster_buyuk(&sub.verdict)));
             }
         }
+    }
+    for h in d.integrity.hits.iter().filter(|h| h.rank >= 1) {
+        s.push(format!("[{}] {}", goster_buyuk(&h.verdict), uslice(&h.title, 110)));
+        s.push(format!("  - {}", uslice(&h.reason, 110)));
     }
     rep.summary = join(&s, "\n");
     rep

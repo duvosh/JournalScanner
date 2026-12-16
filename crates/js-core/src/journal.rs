@@ -58,6 +58,8 @@ pub struct JournalScan {
     pub notes: StrList,
     pub errors: StrList,
     pub sources: StrList,
+    /// Çalıştırma geçmişi + iz silme bölümü (bulguları `hits` içine de eklenir).
+    pub traces: crate::forensic::ForensicScan,
 }
 impl Default for JournalScan {
     fn default() -> Self {
@@ -79,6 +81,7 @@ impl Default for JournalScan {
             notes: Vec::new(),
             errors: Vec::new(),
             sources: Vec::new(),
+            traces: Default::default(),
         }
     }
 }
@@ -495,6 +498,18 @@ fn usn_wanted(name: &str, reason: u32) -> bool {
     codeish || no_ext || any_ext_ok || !tok.is_empty()
 }
 
+/// USN günlüğü bilgisi (Windows): (kimlik, ilk USN, sonraki USN) ya da hata kodu.
+#[cfg(windows)]
+pub fn usn_query(drive: char) -> Result<(u64, i64, i64), u32> {
+    usn_win::usn_query(drive)
+}
+
+/// Seçilen dosyaların USN olayları (Windows): (yol, eylem, zaman).
+#[cfg(windows)]
+pub fn usn_collect(drive: char, cutoff: f64, want: &dyn Fn(&str, u32) -> bool) -> Vec<(String, String, f64)> {
+    usn_win::usn_collect(drive, cutoff, want)
+}
+
 #[cfg(windows)]
 mod usn_win {
     use super::*;
@@ -567,6 +582,68 @@ mod usn_win {
     }
 
     pub fn read_usn_volume(drive: char, cutoff: f64, out: &mut Vec<JEntry>, errs: &mut StrList) {
+        read_usn_volume_with(drive, cutoff, &usn_wanted, out, errs, None);
+    }
+
+    /// USN günlüğü bilgisi: (günlük kimliği, ilk USN, sonraki USN) ya da Windows hata kodu.
+    pub fn usn_query(drive: char) -> Result<(u64, i64, i64), u32> {
+        let vol: Vec<u16> = format!("\\\\.\\{}:", drive)
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: vol NUL ile biten geçerli geniş dizgi
+        let hv = unsafe {
+            CreateFileW(
+                PCWSTR(vol.as_ptr()),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        };
+        let hv = match hv {
+            Ok(h) if h != INVALID_HANDLE_VALUE => Handle(h),
+            _ => return Err(5),
+        };
+        let mut jd = [0u8; 80];
+        let mut br: u32 = 0;
+        // SAFETY: çıktı tamponu jd geçerli; br yerel değişken
+        let ok = unsafe {
+            DeviceIoControl(
+                hv.0,
+                FSCTL_QUERY_USN_JOURNAL,
+                None,
+                0,
+                Some(jd.as_mut_ptr().cast()),
+                jd.len() as u32,
+                Some(&mut br),
+                None,
+            )
+        };
+        if let Err(e) = ok {
+            return Err((e.code().0 as u32) & 0xFFFF);
+        }
+        Ok((rd64(&jd), rd64(&jd[8..]) as i64, rd64(&jd[16..]) as i64))
+    }
+
+    /// Belirli dosyaların (ör. silinen .pf / .lnk / .log) USN kayıtları: (yol, eylem, zaman, sebep).
+    pub fn usn_collect(drive: char, cutoff: f64, want: &dyn Fn(&str, u32) -> bool) -> Vec<(String, String, f64)> {
+        let mut out = Vec::new();
+        let mut errs = Vec::new();
+        read_usn_volume_with(drive, cutoff, want, &mut out, &mut errs, Some(true));
+        out.into_iter().map(|e| (e.path, e.action, e.t)).collect()
+    }
+
+    fn read_usn_volume_with(
+        drive: char,
+        cutoff: f64,
+        want: &dyn Fn(&str, u32) -> bool,
+        out: &mut Vec<JEntry>,
+        errs: &mut StrList,
+        all_events: Option<bool>,
+    ) {
         let vol: Vec<u16> = format!("\\\\.\\{}:", drive)
             .encode_utf16()
             .chain(std::iter::once(0))
@@ -658,7 +735,7 @@ mod usn_win {
                     Some(a) => a,
                     None => continue,
                 };
-                if !usn_wanted(&rec.name, rec.reason) {
+                if !want(&rec.name, rec.reason) {
                     continue;
                 }
                 let parent = resolve_parent(hv.0, rec.parent_frn, &mut parent_cache);
@@ -667,7 +744,11 @@ mod usn_win {
                 } else {
                     path_join(&parent, &rec.name)
                 };
-                let key = py_lower(&full);
+                let key = if all_events.is_some() {
+                    format!("{}|{}|{}", py_lower(&full), action, when)
+                } else {
+                    py_lower(&full)
+                };
                 let replace = match dedup.get(&key) {
                     None => true,
                     Some(d) => when > d.t,
@@ -723,7 +804,93 @@ struct Item {
     read_from: String,
 }
 
+/// Journal Geçmişi: dosya hareketleri (USN + Recent) + çalıştırma geçmişi + iz silme.
 pub fn scan_journal(days: i32, progress: Option<StrProgress>, stop: Option<&StopFlag>) -> JournalScan {
+    let mut s = scan_journal_files(days, progress, stop);
+    if !stop.is_some_and(|f| f.is_set()) {
+        let t = crate::forensic::scan_traces(progress, stop);
+        merge_traces(&mut s, t);
+    }
+    s
+}
+
+/// İz bulgularını Journal satırlarına ekler, sıralar ve yeniden sayar.
+pub fn merge_traces(s: &mut JournalScan, t: crate::forensic::ForensicScan) {
+    for h in &t.hits {
+        // Aynı dosya zaten bir Journal satırıysa yeni satır açma; çalıştırma kanıtını ona ekle.
+        if !h.path.is_empty() {
+            let key = py_lower(&h.path);
+            if let Some(x) = s.hits.iter_mut().find(|x| py_lower(&x.path) == key) {
+                let r = |t: char| match t {
+                    'k' => 3,
+                    'y' => 2,
+                    's' => 1,
+                    _ => 0,
+                };
+                if r(h.tag) > r(x.tag) {
+                    x.tag = h.tag;
+                    x.verdict = h.verdict.clone();
+                    x.reason = h.reason.clone();
+                }
+                x.detail.push(String::new());
+                x.detail.push(format!("  Ayrıca {}:", h.group));
+                x.detail.extend(h.detail.iter().skip(1).cloned());
+                continue;
+            }
+        }
+        s.hits.push(JournalHit {
+            action: h.group.clone(),
+            path: if h.path.is_empty() {
+                h.reason.clone()
+            } else {
+                h.path.clone()
+            },
+            name: h.title.clone(),
+            exists: true,
+            in_recycle: false,
+            when: h.when.clone(),
+            source: h.group.clone(),
+            verdict: h.verdict.clone(),
+            tag: h.tag,
+            reason: h.reason.clone(),
+            detail: h.detail.clone(),
+            ..Default::default()
+        });
+    }
+    s.traces = t;
+    s.hits.sort_by_key(|h| match h.tag {
+        'k' => 0,
+        'y' => 1,
+        's' => 2,
+        _ => 3,
+    });
+    s.kesin = 0;
+    s.yasakli = 0;
+    s.supheli = 0;
+    s.info = 0;
+    for (n, h) in s.hits.iter_mut().enumerate() {
+        h.id = format!("j{}", n);
+        match h.tag {
+            'k' => s.kesin += 1,
+            'y' => s.yasakli += 1,
+            's' => s.supheli += 1,
+            _ => s.info += 1,
+        }
+    }
+    s.verdict = if s.kesin > 0 {
+        "KESIN HILE"
+    } else if s.yasakli > 0 {
+        "YASAKLI ISLEV"
+    } else if s.supheli > 0 {
+        "SUPHELI"
+    } else {
+        "TEMIZ"
+    }
+    .to_string();
+    s.ran = true;
+}
+
+fn scan_journal_files(days: i32, progress: Option<StrProgress>, stop: Option<&StopFlag>) -> JournalScan {
     let mut s = JournalScan {
         days,
         ..Default::default()
@@ -972,7 +1139,7 @@ pub fn journal_hit_lines(h: &JournalHit) -> Vec<String> {
 
 pub fn journal_overview_lines(s: &JournalScan) -> Vec<String> {
     let mut l: Vec<String> = vec![
-        "JOURNAL GEÇMİŞİ (açılan / oluşturulan / değiştirilen / silinen)".to_string(),
+        "JOURNAL GEÇMİŞİ (açılan / oluşturulan / değiştirilen / silinen + çalıştırma geçmişi + iz silme)".to_string(),
         format!("Son {} gün  -  NTFS USN değişim günlüğü + Recent (.lnk)", s.days),
         "=".repeat(70),
         String::new(),
@@ -1001,7 +1168,7 @@ pub fn journal_overview_lines(s: &JournalScan) -> Vec<String> {
     }
     if s.info != 0 {
         l.push(format!(
-            "Bilgi satırı: {} (içeriği okunamayan, hile adli silinmiş dosya)",
+            "Bilgi satırı: {} (içeriği okunamayan silinmiş dosya, çalıştırma geçmişi / iz kaydı)",
             s.info
         ));
     }
@@ -1014,6 +1181,13 @@ pub fn journal_overview_lines(s: &JournalScan) -> Vec<String> {
     }
     for e in &s.errors {
         l.push(format!("  [!] {}", e));
+    }
+    if s.traces.ran {
+        l.push(String::new());
+        l.extend(crate::forensic::forensic_overview_lines(
+            "ÇALIŞTIRMA GEÇMİŞİ VE İZ SİLME (BAM, UserAssist, MUICache, PCA, ShellBags, atlama listeleri, USN, olay günlüğü, Prefetch)",
+            &s.traces,
+        ));
     }
     l
 }
@@ -1113,6 +1287,44 @@ mod tests {
         assert_eq!(lnk_target_path(&d), ""); // HasLinkInfo yok
         d[20] = 0x3; // IDList + LinkInfo ama veri yok
         assert_eq!(lnk_target_path(&d), "");
+    }
+
+    #[test]
+    fn iz_bulgulari_birlesir() {
+        let mut s = JournalScan::default();
+        s.hits.push(JournalHit {
+            path: "C:\\x\\a.jar".into(),
+            detail: vec!["baş".into()],
+            ..Default::default()
+        });
+        let mut o = crate::forensic::Out::default();
+        o.add(
+            crate::forensic::G_EXEC,
+            3,
+            "Çalıştırılmış: a.jar",
+            "C:\\X\\A.JAR",
+            1.0,
+            "r",
+            vec![],
+        );
+        o.add(
+            crate::forensic::G_WIPE,
+            1,
+            "Olay günlüğü",
+            "",
+            2.0,
+            "temizlenmiş",
+            vec![],
+        );
+        merge_traces(&mut s, o.finish("T"));
+        assert_eq!(s.hits.len(), 2);
+        assert_eq!(s.hits[0].tag, 'k');
+        assert_eq!(s.hits[0].id, "j0");
+        assert!(s.hits[0].detail.iter().any(|l| l.contains("Ayrıca")));
+        assert_eq!(s.hits[1].path, "temizlenmiş");
+        assert_eq!((s.kesin, s.supheli, s.info), (1, 1, 0));
+        assert_eq!(s.verdict, "KESIN HILE");
+        assert!(s.traces.ran);
     }
 
     #[test]

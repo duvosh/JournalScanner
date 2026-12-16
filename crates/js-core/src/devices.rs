@@ -173,7 +173,7 @@ pub struct BtReg {
     pub last_seen: OptT,
 }
 
-fn ft_dt(ft: u64, now: f64) -> OptT {
+pub(crate) fn ft_dt(ft: u64, now: f64) -> OptT {
     let t = filetime_to_epoch(ft)?;
     let year: i32 = fmt_local(t, "%Y").trim().parse().ok()?;
     if year < 2000 || t > now + 2.0 * 86400.0 {
@@ -820,7 +820,7 @@ fn decode_prop(ptype: u32, raw: &[u8], now: f64) -> PropVal {
     v
 }
 
-fn wide_z(s: &str) -> Vec<u16> {
+pub(crate) fn wide_z(s: &str) -> Vec<u16> {
     let mut w = widen(s);
     if w.last() != Some(&0) {
         w.push(0);
@@ -898,14 +898,14 @@ fn enumerate_devices(present_only: bool, ids_only: bool, now: f64) -> Result<Vec
     Ok(out)
 }
 
-struct RegVal {
-    ty: u32,
-    data: Bytes,
+pub(crate) struct RegVal {
+    pub(crate) ty: u32,
+    pub(crate) data: Bytes,
 }
 
-const KEY_FLAGS: REG_SAM_FLAGS = REG_SAM_FLAGS(KEY_READ.0 | KEY_WOW64_64KEY.0);
+pub(crate) const KEY_FLAGS: REG_SAM_FLAGS = REG_SAM_FLAGS(KEY_READ.0 | KEY_WOW64_64KEY.0);
 
-fn reg_values(root: HKEY, path: &str) -> BTreeMap<String, RegVal> {
+pub(crate) fn reg_values(root: HKEY, path: &str) -> BTreeMap<String, RegVal> {
     let mut out: BTreeMap<String, RegVal> = BTreeMap::new();
     let wp = wide_z(path);
     let mut k = HKEY::default();
@@ -963,7 +963,7 @@ fn reg_values(root: HKEY, path: &str) -> BTreeMap<String, RegVal> {
     out
 }
 
-fn reg_subkeys(root: HKEY, path: &str) -> StrList {
+pub(crate) fn reg_subkeys(root: HKEY, path: &str) -> StrList {
     let mut out: StrList = Vec::new();
     let wp = wide_z(path);
     let mut k = HKEY::default();

@@ -95,6 +95,66 @@ fn rpm_u16(h: HANDLE, addr: u64) -> Option<u16> {
     }
 }
 
+/// Bellekteki modül JNI_CreateJavaVM dışa aktarıyor mu: Java motorunu (jvm.dll) ADINDAN değil
+/// içeriğinden tanır (adı değiştirilmiş / gömülü JVM). Ad tablosu sıralı olduğundan ikili arama
+/// yapılır; yalnızca birkaç küçük okuma gerekir.
+pub fn module_exports_jvm(h: HANDLE, base: u64) -> bool {
+    const WANT: &[u8] = b"JNI_CreateJavaVM";
+    if rpm_u16(h, base) != Some(0x5A4D) {
+        return false;
+    }
+    let Some(lfanew) = rpm_u32(h, base + 0x3c) else {
+        return false;
+    };
+    if lfanew > 0x1000 {
+        return false;
+    }
+    let pe = base + lfanew as u64;
+    if rpm_u32(h, pe) != Some(0x4550) {
+        return false;
+    }
+    let opt = pe + 24;
+    let dd = opt + if rpm_u16(h, opt) == Some(0x20b) { 0x70 } else { 0x60 };
+    let (Some(rva), Some(size)) = (rpm_u32(h, dd), rpm_u32(h, dd + 4)) else {
+        return false;
+    };
+    if rva == 0 || size < 40 {
+        return false;
+    }
+    let exp = base + rva as u64;
+    let (Some(n), Some(names)) = (rpm_u32(h, exp + 24), rpm_u32(h, exp + 32)) else {
+        return false;
+    };
+    if n == 0 || n > 200_000 || names == 0 {
+        return false;
+    }
+    let name_at = |i: u32| -> Option<Vec<u8>> {
+        let r = rpm_u32(h, base + names as u64 + 4 * i as u64)?;
+        let mut b = [0u8; 40];
+        let got = read_pagewise(h, base + r as u64, &mut b);
+        if got == 0 {
+            return None;
+        }
+        let e = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+        Some(b[..e].to_vec())
+    };
+    let (mut lo, mut hi) = (0u32, n);
+    let mut steps = 0;
+    while lo < hi && steps < 40 {
+        steps += 1;
+        let mid = lo + (hi - lo) / 2;
+        let Some(nm) = name_at(mid) else {
+            return false;
+        };
+        match nm.as_slice().cmp(WANT) {
+            std::cmp::Ordering::Equal => return true,
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+        }
+    }
+    false
+}
+
 pub fn read_pagewise(h: HANDLE, addr: u64, buf: &mut [u8]) -> usize {
     let n = buf.len();
     let (mut pos, mut ok) = (0usize, 0usize);
@@ -446,7 +506,9 @@ impl Ctx {
                                 }
                                 let mut bn = [0u16; 260];
                                 let l = unsafe { GetModuleBaseNameW(ph, Some(m), &mut bn) };
-                                if l != 0 && lower_w(&from_w(&bn[..l as usize])) == "jvm.dll" {
+                                if (l != 0 && lower_w(&from_w(&bn[..l as usize])) == "jvm.dll")
+                                    || module_exports_jvm(ph, m.0 as usize as u64)
+                                {
                                     has_jvm = true;
                                 }
                             }

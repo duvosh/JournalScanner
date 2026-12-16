@@ -206,7 +206,9 @@ fn run(args: &[String]) -> i32 {
         "diskreport" => {
             let roots: Vec<String> = args[2..].to_vec();
             let mut ds = DiskScanner::new(roots, None, None, 0, Vec::new());
-            out(&build_disk_report(&ds.run()).full);
+            let mut d = ds.run();
+            d.integrity = js_core::forensic::scan_integrity(None, None);
+            out(&build_disk_report(&d).full);
             0
         }
         "pf" => {

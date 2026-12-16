@@ -38,6 +38,7 @@ pub fn page_icon(p: Page) -> Icon {
         Page::Str => Icon::Text,
         Page::Brow => Icon::Globe,
         Page::Jrnl => Icon::History,
+        Page::Env => Icon::Folder,
     }
 }
 

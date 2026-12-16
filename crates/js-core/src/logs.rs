@@ -194,6 +194,41 @@ pub fn launcher_roots() -> StrList {
     if home.is_empty() {
         home = home_dir();
     }
+    launcher_roots_in(&home, &appdata, true)
+}
+
+/// Başka bir Windows hesabının (profil klasörü verilen) başlatıcı klasörleri.
+pub fn launcher_roots_for(home: &str) -> StrList {
+    launcher_roots_in(home, &path_join_all(&[home, "AppData", "Roaming"]), false)
+}
+
+/// Verilen başlatıcı köklerindeki log klasörleri.
+pub fn launcher_log_dirs_in(roots: &[String]) -> StrList {
+    let mut found = Vec::new();
+    let mut budget = 20000;
+    for r in roots {
+        find_named_dirs(r, "logs", 6, &mut found, &mut budget);
+    }
+    let mut out: StrList = Vec::new();
+    for d in found {
+        if dir_has_ext(&d, ".log") || dir_has_ext(&d, ".log.gz") {
+            out.push(d.clone());
+        }
+        let mut ents = Vec::new();
+        if !list_dir(&d, &mut ents) {
+            continue;
+        }
+        for e in &ents {
+            if e.is_dir && !e.reparse && (dir_has_ext(&e.path, ".log") || dir_has_ext(&e.path, ".log.gz")) {
+                out.push(e.path.clone());
+            }
+        }
+    }
+    out
+}
+
+fn launcher_roots_in(home: &str, appdata: &str, with_env: bool) -> StrList {
+    let (home, appdata) = (home.to_string(), appdata.to_string());
     let mut c: StrList = Vec::new();
     for n in [
         ".minecraft",
@@ -216,9 +251,11 @@ pub fn launcher_roots() -> StrList {
         c.push(path_join(&home, n));
     }
     c.push(path_join_all(&[&home, "curseforge", "minecraft", "Instances"]));
-    for x in split(&env("JS_LAUNCHER_ROOTS"), ";", -1) {
-        if !strip(&x, WS_CHARS).is_empty() {
-            c.push(strip(&x, WS_CHARS));
+    if with_env {
+        for x in split(&env("JS_LAUNCHER_ROOTS"), ";", -1) {
+            if !strip(&x, WS_CHARS).is_empty() {
+                c.push(strip(&x, WS_CHARS));
+            }
         }
     }
     let mut out = Vec::new();
@@ -320,27 +357,8 @@ pub fn auto_mod_dirs(primary: &str) -> StrList {
 }
 
 pub fn launcher_log_dirs() -> StrList {
-    let mut found = Vec::new();
-    let mut budget = 20000;
-    for r in launcher_roots() {
-        find_named_dirs(&r, "logs", 6, &mut found, &mut budget);
-    }
-    let mut out = Vec::new();
-    for d in found {
-        if dir_has_ext(&d, ".log") || dir_has_ext(&d, ".log.gz") {
-            out.push(d.clone());
-        }
-        let mut ents = Vec::new(); // örnek: .lunarclient\logs\game
-        if !list_dir(&d, &mut ents) {
-            continue;
-        }
-        for e in &ents {
-            if e.is_dir && !e.reparse && (dir_has_ext(&e.path, ".log") || dir_has_ext(&e.path, ".log.gz")) {
-                out.push(e.path.clone());
-            }
-        }
-    }
-    out
+    // örnek: .lunarclient\logs\game
+    launcher_log_dirs_in(&launcher_roots())
 }
 
 pub fn log_dirs(extra_mods_dir: &str) -> StrList {

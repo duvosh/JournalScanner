@@ -623,6 +623,8 @@ pub struct DiskResult {
     pub results: Vec<ResultP>,
     pub text_hits: Vec<TextHit>,
     pub error: String,
+    /// Bütünlük bölümü (kütüphane / Java / çökme kaydı / Java süreçleri / sürücüler).
+    pub integrity: crate::forensic::ForensicScan,
 }
 
 fn expected_ext(kind: &str) -> Option<&'static [&'static str]> {
