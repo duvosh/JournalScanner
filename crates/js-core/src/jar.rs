@@ -4887,6 +4887,16 @@ pub fn scan_jar_bytes(
     let mut evp: Vec<EvP> = Vec::new();
     let mut bad = 0i32;
     let nms = nm();
+    // Şifreli metinler (karartıcı): taramada da çözülür ki her sınıf, inceleme ekranındaki
+    // kadar güçlü taransın. Çözücü güvenli sanal makinede çalışır (dosya/ağ erişimi yok).
+    let cls_idx: HashMap<String, usize> = class_entries
+        .iter()
+        .enumerate()
+        .map(|(i, ce)| (ce.0.trim_end_matches(".class").to_string(), i))
+        .collect();
+    let jloader = |internal: &str| -> Option<Vec<u8>> { cls_idx.get(internal).map(|&i| class_entries[i].1.to_vec()) };
+    let mut dec_classes = 0usize;
+    let mut dec_total = 0usize;
     for ce in &class_entries {
         if stopped() {
             break;
@@ -4937,9 +4947,44 @@ pub fn scan_jar_bytes(
             }
         }
         match build_class_ev(n, b, &refmap) {
-            Ok(e) => evp.push(e),
+            Ok(mut e) => {
+                if !shallow && dec_classes < 200 && (touches_mc(&e) || e.is_mixin) && crate::jvm::has_decoder_calls(b) {
+                    dec_classes += 1;
+                    let dec = crate::jvm::decrypt_strings(b, &jloader, 3_000_000);
+                    if !dec.is_empty() {
+                        if let Some(m) = Arc::get_mut(&mut e) {
+                            for d in dec {
+                                if d.text.is_empty() || m.strings.contains(&d.text) {
+                                    continue;
+                                }
+                                // Şifreli yansıma (reflection) adları: gizlenmiş Minecraft erişimi.
+                                let t = d.text.as_str();
+                                desc_classes(t, |x| {
+                                    m.refs.insert(x.to_string());
+                                });
+                                inter_tokens(t, |x| {
+                                    m.tokens.insert(x.to_string());
+                                });
+                                if t.starts_with("net.minecraft.") || t.starts_with("net/minecraft/") {
+                                    m.refs.insert(first_seg(&replace_all(t, ".", "/"), "(").to_string());
+                                    m.reflective = true;
+                                }
+                                m.strings.push(d.text);
+                                dec_total += 1;
+                            }
+                        }
+                    }
+                }
+                evp.push(e)
+            }
             Err(_) => bad += 1,
         }
+    }
+    if dec_total > 0 {
+        res.notes.push(format!(
+            "Karartılmış (şifreli) {} metin, {} sınıfta güvenli sanal makinede çözüldü ve taramaya katıldı.",
+            dec_total, dec_classes
+        ));
     }
     if bad != 0 && !shallow {
         res.notes.push(format!(

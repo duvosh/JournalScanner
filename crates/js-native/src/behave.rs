@@ -535,6 +535,24 @@ pub fn assess(d: &[u8], o: &AnalyzeOpts, a: &mut Analysis) {
         ]
         .iter()
         .any(|x| hid(a, x));
+    // Şifrelenerek saklanmış Minecraft adları (emülasyonla çözüldü).
+    let is_mc = |t: &str| {
+        let l = t.trim_start_matches("()").trim_start_matches('L');
+        l.starts_with("net/minecraft/")
+            || l.starts_with("com/mojang/")
+            || ((l.starts_with("method_") || l.starts_with("field_") || l.starts_with("class_"))
+                && l.len() > 7
+                && l.bytes().skip_while(|c| *c != b'_').skip(1).all(|c| c.is_ascii_digit()))
+    };
+    let mc_hidden: Vec<String> = a.decrypted.iter().filter(|t| is_mc(t)).cloned().collect();
+    let jni_hidden = a
+        .decrypted
+        .iter()
+        .any(|t| t.contains("JNI_") || t.contains("jvm.dll") || t.starts_with("(L") || t.starts_with("()"));
+    let jvm = jvm
+        || a.decrypted
+            .iter()
+            .any(|t| t.contains("JNI_GetCreatedJavaVMs") || t.contains("jvm.dll"));
     let class_def =
         pat(a, "defineclass") || hid(a, "defineclass") || a.jvmti_const || !a.cat_labels[C_JVMTI as usize].is_empty();
 
@@ -663,7 +681,8 @@ pub fn assess(d: &[u8], o: &AnalyzeOpts, a: &mut Analysis) {
     }
 
     // --- 3) işlev tarifli ayarlar ----------------------------------------------------
-    let extra: Vec<String> = a.hidden.iter().map(|h| h.text.clone()).collect();
+    let mut extra: Vec<String> = a.hidden.iter().map(|h| h.text.clone()).collect();
+    extra.extend(a.decrypted.iter().cloned());
     let sem = sem_scan(d, &extra);
     let ncomb = sem_combat_count(&sem);
     let modui = !sem[SEM_MODUI].is_empty();
@@ -777,6 +796,36 @@ pub fn assess(d: &[u8], o: &AnalyzeOpts, a: &mut Analysis) {
                 "Sarmalayıcı (proxy) DLL: başka kütüphanenin kopyasını taşıyor",
             );
         }
+    }
+    // --- 5) şifreyle gizlenmiş Minecraft adları ------------------------------------------
+    if mc_hidden.len() >= 3 {
+        notes.push(format!(
+            "ŞİFRELİ MINECRAFT ERİŞİMİ: Dosya Minecraft'ın iç sınıf / metot / alan adlarını ({} adet) ŞİFRELEYEREK saklıyor; düz metin taramasında görünmüyorlar, kodu sanal yürütülerek çözüldü (ör. {}).",
+            mc_hidden.len(),
+            mc_hidden.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
+        ));
+        notes.push("  - Meşru bir program Minecraft'ın sınıf adlarını şifreleyip gizlemez; bu, yerel koddan oyunun içine (JNI ile) erişip bunu saklamaya çalışan hilelere özgüdür.".to_string());
+        if jvm || jni_hidden {
+            if level < 3 {
+                level = 3;
+                why = format!(
+                    "Minecraft'ın iç sınıf/metot adlarını şifreleyerek saklayan ve Java'ya (JNI) bağlanan yerel kod ({} gizli Minecraft adı)",
+                    mc_hidden.len()
+                );
+            }
+        } else if level < 2 {
+            level = 2;
+            why = format!(
+                "Minecraft sınıf adlarını şifreleyerek saklayan yerel kod ({} gizli ad)",
+                mc_hidden.len()
+            );
+        }
+        add_ev(
+            a,
+            'H',
+            40,
+            &format!("Şifreyle gizlenmiş Minecraft adları: {}", mc_hidden.len()),
+        );
     }
     // --- 2) oyun içi hile iskeleti (proxy olmadan) -------------------------------------
     if level < 3 && is_dll && jvm {

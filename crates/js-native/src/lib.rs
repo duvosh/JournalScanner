@@ -20,6 +20,7 @@ pub mod analysis;
 pub mod analyze;
 pub mod behave;
 pub mod classfile;
+pub mod emu;
 pub mod hidden;
 pub mod jbytecode;
 mod jf_data;

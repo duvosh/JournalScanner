@@ -222,6 +222,33 @@ pub fn analyze_buffer(d: &[u8], o: &AnalyzeOpts, a: &mut Analysis) {
                     a.hid_stack += 1;
                 }
             });
+            // Şifreli stringler: kodu sanal olarak yürütüp çözülen metni oku (şemadan bağımsız).
+            if !o.mem_image || d.len() <= (48 << 20) {
+                let plain = |t: &[u8]| memchr::memmem::find(d, t).is_some();
+                let mut dec: Vec<(Vec<u8>, usize)> = Vec::new();
+                let stx = crate::emu::decrypt_strings(d, &pe, 3_000_000, &mut |s, rva| {
+                    if dec.len() < 4000 && !seen_stk.contains(s) && !plain(s) {
+                        dec.push((s.to_vec(), rva as usize));
+                    }
+                });
+                a.emu_seeds = stx.seeds as i32;
+                // Yarım kopyalar (başka bir çözülmüş stringin parçası) atılır.
+                let all: Vec<Vec<u8>> = dec.iter().map(|x| x.0.clone()).collect();
+                dec.retain(|(s, _)| {
+                    !all.iter()
+                        .any(|o| o.len() > s.len() && memchr::memmem::find(o, s).is_some())
+                        && !seen_stk
+                            .iter()
+                            .any(|o| o.len() > s.len() && memchr::memmem::find(o, s).is_some())
+                });
+                for (s, off) in dec {
+                    seen_stk.insert(s.clone());
+                    feed_hidden(a, &mut cx, &s, off, "şifresi çözüldü");
+                    if a.decrypted.len() < 400 {
+                        a.decrypted.push(bs(&s[..s.len().min(160)]));
+                    }
+                }
+            }
             a.pe = pe;
         }
         {
@@ -607,6 +634,25 @@ pub fn render_analysis(a: &Analysis) -> Vec<String> {
             for n in &a.sem_notes {
                 line(&mut l, &format!("  - {}", n));
             }
+        }
+    }
+    if !a.decrypted.is_empty() {
+        hdr(
+            &mut l,
+            "ŞİFRESİ ÇÖZÜLEN / ÇALIŞIRKEN KURULAN STRINGLER (kod sanal yürütüldü, dosya çalıştırılmadı)",
+        );
+        line(
+            &mut l,
+            &format!(
+                "Dosyada düz metin olarak bulunmayan {} string, onları çözen kod emüle edilerek okundu:",
+                a.decrypted.len()
+            ),
+        );
+        for t in a.decrypted.iter().take(80) {
+            line(&mut l, &format!("  {}", t));
+        }
+        if a.decrypted.len() > 80 {
+            line(&mut l, &format!("  ... (+{} string daha)", a.decrypted.len() - 80));
         }
     }
     if !a.hidden.is_empty() {

@@ -99,7 +99,7 @@ Sol menüden bir kategori seçin (örneğin **Mod Taraması**) ve sayfanın üst
 
 ## 7. Her tarama ne yapar?
 
-- **Mod Taraması:** Minecraft'ın `mods` klasörlerindeki dosyaları inceler. Prism, MultiMC, CurseForge, Modrinth, Lunar, Feather, Badlion gibi başlatıcıların klasörlerini kendisi bulur.
+- **Mod Taraması:** Minecraft'ın `mods` klasörlerindeki dosyaları inceler. Karartılmış (obfuscated) modlarda şifreli metinler güvenli sanal makinede çözülüp taramaya katılır; kod inceleme ekranındaki çözme gücü taramada da kullanılır. Prism, MultiMC, CurseForge, Modrinth, Lunar, Feather, Badlion gibi başlatıcıların klasörlerini kendisi bulur.
 - **Disk Taraması:** Bütün diskte gizlenmiş hile dosyası arar. Adı değiştirilmiş, arşivin (zip, rar, 7z...) içine konmuş ya da başka bir dosyanın içine gömülmüş olsa da bulur.
 - **Log Taraması:** Minecraft'ın son günlerdeki kayıt dosyalarına bakar. Hangi modlarla oynandığını oradan çıkarır. Logdaki her mod kimliği için jar'ın nerede olduğunu bulur; oyunun klasöründe yoksa (silinmiş / taşınmış) cihazın geri kalanında (Masaüstü, İndirilenler, Belgeler, geçici klasör, başlatıcı klasörleri) **aynı kimlikli kopyaları** arar ve onların kodunu da tarar. Kopya hile / yasaklı / şüpheli çıkarsa log satırı da işaretlenir ("Nereden" ve "Cihazdaki aynı kimlikli kopyalar" satırları). Örnek: logda `appleskin` görünüyor ama cihazdaki `appleskin` kimlikli jar'ın içi TriggerBot ise log da işaretlenir.
 - **Aktif Client:** Şu an çalışan Minecraft'ı inceler: hangi sürüm, hangi başlatıcı, hangi dosyaları kullanıyor, içine bir şey enjekte edilmiş mi.
@@ -111,6 +111,7 @@ Sol menüden bir kategori seçin (örneğin **Mod Taraması**) ve sayfanın üst
   - **Oyun içi hile iskeleti:** Java'ya bağlanma + oyun üstü menü (ImGui) + sahte tıklama / tuş dinleme.
   - **Ayar yazılarının anlattığı işlev:** Modül adı "Drift Lock" ya da "Pulse Gate" olsa bile ayar yazıları ("Reaction (ms)", "Skip teammates", "Sword / Axe only", "Hit Window") işlevi ele verir.
   - **Uzaktan sınıf yükleyici:** İçinde Java sınıfı olmayan, internetten aldığı sınıfları oyuna tanımlayan DLL / EXE (VDS / webhook'tan çekilen sınıflar).
+  - **Şifreli stringler:** Hile stringlerini (Java'ya bağlanma adı, Minecraft sınıf / metot adları, menü yazıları) şifreleyip çalışırken çözüyorsa, tarayıcı o çözme kodunu **sanal olarak** yürütür (dosya asla çalıştırılmaz) ve düz metni okur. Şifreleme şekli ne olursa olsun anahtar kodun içindeyse çözülür. Minecraft'ın iç adlarını şifreleyip saklayan ve Java'ya bağlanan DLL **KESİN HİLE** sayılır. Kod incelemede "ŞİFRESİ ÇÖZÜLEN STRINGLER" bölümünde her ad gerçek karşılığıyla (ör. `class_746` = ClientPlayerEntity) gösterilir.
   - Aynı kontrol Disk Taraması, Journal ve Tarayıcı indirmeleri ile mod jar'larının içindeki DLL'ler için de yapılır.
 - **String Scanner:** Oyunun belleğinde kalan hile izlerini arar. Sohbette yazılan hile isimleri sayılmaz, sadece hilenin kendisinden kalan izler sayılır. Ayrıca:
   - Bellekte bulunan **Java sınıf baytlarını** adına değil **davranışına** göre inceler. Diske hiç yazılmadan internetten / VDS'den çekilip yüklenen sınıflar da böyle yakalanır ("BELLEKTE HİLE SINIFI"). Sınıf Java dışından (bir DLL'den) tanımlanmışsa KESİN, Java yığınındaysa ŞÜPHELİ yazar; Mod Taraması o sınıfı içeren bir dosya bulmadıysa sınıf dosyasız yüklenmiştir.

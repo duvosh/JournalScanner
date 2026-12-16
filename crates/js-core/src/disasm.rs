@@ -215,6 +215,11 @@ pub fn mc_class_name(internal: &str) -> Option<String> {
     if !internal.starts_with("net/minecraft/class_") {
         return None;
     }
+    if !MC_CLASSES.iter().any(|(_, names)| names.contains(&internal)) {
+        if let Some((_, r)) = crate::data::MC_READABLE.iter().find(|(k, _)| *k == internal) {
+            return Some(r.to_string());
+        }
+    }
     for (_, names) in MC_CLASSES {
         if names.contains(&internal) {
             // listede ara ad, yarn (Fabric) ve mojmap adları var; Fabric modlarıyla tutarlı olsun diye yarn tercih edilir

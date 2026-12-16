@@ -214,6 +214,9 @@ pub struct Analysis {
     pub nb_notes: Vec<String>,
     pub sem_notes: Vec<String>,
     pub sem_classes: i32,
+    /// Emülasyonla şifresi çözülen stringler (düz metinde yok).
+    pub decrypted: Vec<String>,
+    pub emu_seeds: i32,
 }
 
 impl Default for Analysis {
@@ -288,6 +291,8 @@ impl Default for Analysis {
             nb_notes: Vec::new(),
             sem_notes: Vec::new(),
             sem_classes: 0,
+            decrypted: Vec::new(),
+            emu_seeds: 0,
         }
     }
 }

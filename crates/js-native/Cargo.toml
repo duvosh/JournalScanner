@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 memchr.workspace = true
+iced-x86.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [

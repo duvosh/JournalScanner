@@ -1129,6 +1129,40 @@ pub fn human_size(n: u64) -> String {
 
 // ---------------------------------------------------------------- görünümler
 
+/// Çözülen bir stringi okunur hale getirir: Minecraft ara adları gerçek adlarına çevrilir.
+fn decrypted_line(t: &str) -> (String, i8, String) {
+    let core = t.trim_start_matches("()").trim_start_matches('L').trim_end_matches(';');
+    if let Some(n) = mc_class_name(core) {
+        return (
+            format!("  \"{}\"   => Minecraft sınıfı {}", t, n),
+            0,
+            "Şifrelenmiş Minecraft sınıf adı: yerel kod bu sınıfa JNI ile erişiyor.".into(),
+        );
+    }
+    if let Some(n) = crate::disasm::mc_member_name(core) {
+        return (
+            format!("  \"{}\"   => Minecraft üyesi {}", t, n),
+            0,
+            "Şifrelenmiş Minecraft metot/alan adı: yerel kod bunu JNI ile çağırıyor / okuyor.".into(),
+        );
+    }
+    if core.starts_with("net/minecraft/") || core.starts_with("com/mojang/") {
+        return (
+            format!("  \"{}\"   => Minecraft", t),
+            0,
+            "Şifrelenmiş Minecraft adı.".into(),
+        );
+    }
+    if t.starts_with("JNI_") || t.contains("jvm.dll") {
+        return (
+            format!("  \"{}\"   => Java'ya bağlanma", t),
+            0,
+            "Çalışan Java (Minecraft) sanal makinesini bulmak için kullanılır.".into(),
+        );
+    }
+    (format!("  \"{}\"", t), -1, String::new())
+}
+
 fn class_role(cl: &crate::disasm::ClassListing) -> String {
     let ifs: Vec<String> = cl
         .interfaces
@@ -2371,6 +2405,22 @@ fn pe_view(bytes: &[u8], v: &mut View) {
             lines.push((String::new(), -1, String::new()));
             v.facts
                 .push(("Yerel analiz".into(), js_native::score::verdict_name(a.verdict).into()));
+        }
+        if !a.decrypted.is_empty() {
+            lines.push((
+                format!(
+                    "// ŞİFRESİ ÇÖZÜLEN STRINGLER ({}): dosyada düz metin olarak YOK; onları çözen kod sanal yürütülerek okundu",
+                    a.decrypted.len()
+                ),
+                -2,
+                String::new(),
+            ));
+            for t in a.decrypted.iter().take(300) {
+                lines.push(decrypted_line(t));
+            }
+            lines.push((String::new(), -1, String::new()));
+            v.facts
+                .push(("Şifresi çözülen".into(), format!("{} string", a.decrypted.len())));
         }
     }
     // ---- özet: bu dosya ne yapabilir

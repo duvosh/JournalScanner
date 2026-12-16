@@ -47,6 +47,19 @@ pub fn prefilter(d: &[u8]) -> bool {
         b"DefineClass",
         b"ImGui",
         b"imgui",
+        // Stringleri şifreli dosyalar: içe aktarılan Windows fonksiyon adları düz kalır.
+        b"SendInput\0",
+        b"mouse_event\0",
+        b"keybd_event\0",
+        b"GetAsyncKeyState\0",
+        b"WriteProcessMemory\0",
+        b"ReadProcessMemory\0",
+        b"VirtualAllocEx\0",
+        b"CreateRemoteThread",
+        b"NtCreateThreadEx",
+        b"SetWindowsHookEx",
+        b"wglSwapBuffers",
+        b"SwapBuffers\0",
     ];
     K.iter().any(|k| has(d, k))
 }
