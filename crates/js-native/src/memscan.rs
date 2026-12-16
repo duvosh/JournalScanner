@@ -51,6 +51,28 @@ pub struct ScanRes {
     /// Bellekte bulunan Java sınıf baytları (dosyasız / uzaktan yüklenmiş sınıflar dahil).
     pub jacc: crate::jbytecode::JavaAcc,
     pub jcls: Vec<(String, u64, usize)>,
+    /// Üçüncü taraf (oyun / JDK dışı) sınıfların baytları: js-core tam jar motoruna verilir.
+    pub keep_classes: bool,
+    pub jbytes: Vec<(String, Vec<u8>)>,
+    pub jbytes_total: usize,
+}
+
+/// Oyunun / JDK'nın kendi sınıfı mı (bellek dökümüne alınmaz).
+pub fn is_platform_class(name: &str) -> bool {
+    [
+        "net/minecraft/",
+        "com/mojang/",
+        "java/",
+        "javax/",
+        "jdk/",
+        "sun/",
+        "com/sun/",
+        "org/w3c/",
+        "org/xml/",
+        "org/ietf/",
+    ]
+    .iter()
+    .any(|p| name.starts_with(p))
 }
 
 pub fn hit_is_ident(s: &[u8], st: usize, en: usize) -> bool {
@@ -231,6 +253,14 @@ pub fn process_chunk(
                 if l >= 64 && i + l <= n {
                     if crate::jbytecode::java_add_class(&mut r.jacc, &b[i..i + l]) == 1 {
                         r.jcls.push((ci.name.clone(), base_addr + i as u64, ri));
+                        if r.keep_classes
+                            && !is_platform_class(&ci.name)
+                            && r.jbytes_total + l <= (96 << 20)
+                            && r.jbytes.len() < 60000
+                        {
+                            r.jbytes_total += l;
+                            r.jbytes.push((ci.name.clone(), b[i..i + l].to_vec()));
+                        }
                     }
                     i += l;
                     continue;
@@ -238,6 +268,36 @@ pub fn process_chunk(
             }
         }
         i += 4;
+    }
+}
+
+impl Ctx {
+    /// Bellekteki üçüncü taraf sınıfları js-core'un tam jar motoru (şifre çözme dahil) için
+    /// diske yazar: <klasör>\<pid>\<n>.class + names.txt ("n<TAB>sınıf").
+    fn dump_java_classes(&mut self, t: &Target, r: &ScanRes) {
+        if self.cfg.class_dump.is_empty() || r.jbytes.is_empty() {
+            return;
+        }
+        let dir = format!("{}\\{}", self.cfg.class_dump, t.pid);
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let mut names = String::new();
+        let mut n = 0usize;
+        for (i, (name, bytes)) in r.jbytes.iter().enumerate() {
+            if std::fs::write(format!("{}\\{}.class", dir, i), bytes).is_ok() {
+                names.push_str(&format!("{}\t{}\n", i, name));
+                n += 1;
+            }
+        }
+        let _ = std::fs::write(format!("{}\\names.txt", dir), names);
+        self.out(
+            &format!(
+                "  Bellekteki {} üçüncü taraf Java sınıfı tam analiz için ayrıldı (PID {}).",
+                n, t.pid
+            ),
+            COL_DEF,
+        );
     }
 }
 
@@ -407,6 +467,7 @@ impl Ctx {
         t.regs = enum_regions(t.h);
         let mut r = ScanRes {
             cap_cat: vec![0; C_COUNT],
+            keep_classes: !self.cfg.class_dump.is_empty(),
             ..Default::default()
         };
         let mut buf: Vec<u8> = Vec::new();
@@ -642,6 +703,7 @@ impl Ctx {
             );
         }
         clusters += self.mem_java_classes(t, &r, &span, MANAGED_SPAN);
+        self.dump_java_classes(t, &r);
         if prose_hits != 0 {
             self.out(&format!("  [i] {} eşleşme cümle/sohbet metni içinde (\"... killaura ile banlandi\" gibi): hile kanıtı sayılmadı.", prose_hits), COL_GRY);
         }

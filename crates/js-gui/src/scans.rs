@@ -212,6 +212,7 @@ fn event_task(tx: &Tx, app_stop: &StopFlag) -> (EventResult, PrefetchResult) {
         let r: Vec<i32> = pf
             .findings
             .iter()
+            .filter(|f| f.category != "BILGI")
             .map(|f| match f.category.as_str() {
                 "KESIN_HILE" => 3,
                 "YASAKLI_ISLEV" => 2,
@@ -1133,7 +1134,8 @@ impl App {
                     tx.send(Msg::Nav(Page::Disk, "» bütünlük analizi".into(), 'i'));
                     let itx = tx.clone();
                     let iprog = move |m: &str| itx.send(Msg::Desc(uslice(m, 150)));
-                    d.integrity = js_core::forensic::scan_integrity(Some(&iprog), Some(&istop));
+                    d.integrity = js_core::forensic::scan_integrity(Some(&iprog), Some(&istop), full);
+                    js_core::deep::annotate_timestomp(&mut d.results);
                 }
                 d
             });

@@ -107,6 +107,18 @@ Sol menüden bir kategori seçin (örneğin **Mod Taraması**) ve sayfanın üst
   - **Java çökme kayıtları (`hs_err_pid*.log`):** Çökme anında oyunda yüklü olan ajanlar ve DLL'ler okunur; hâlâ duranların içeriği taranır, silinmiş olanlar listelenir.
   - **Adı değiştirilmiş Java:** Minecraft `java.exe` / `javaw.exe` olmayan bir süreçte ya da adı değiştirilmiş bir Java motoruyla çalışıyorsa yakalanır. Java motoru **adından değil** `JNI_CreateJavaVM` dışa aktarımından tanınır; Minecraft da LWJGL yerel kodundan. İmzasız program ŞÜPHELİ, imzalı başlatıcı BİLGİ. DLL / String Scanner da bu süreçleri artık hedef alır.
   - **Çekirdek sürücüleri:** Hiç imzası olmayan yüklü sürücü, test imzası modu / sürücü imza denetiminin kapatılması ve kullanıcı klasöründen imzasız sürücü kurulumu ŞÜPHELİ. Kötüye kullanılabilen bilinen sürücüler (dosyanın **içindeki** özgün addan tanınır) ve CPU-Z / HWiNFO gibi araçların geçici sürücüleri yalnızca BİLGİ.
+  - **Derin analiz (yönetici gerekir):**
+    - **Silinmiş dosya kurtarma:** Disk doğrudan okunur ($MFT). Silinmiş jar / DLL / EXE / arşivin diskteki alanı hâlâ boşsa (üzerine yazılmamışsa) dosya birebir kurtarılıp içeriği taranır; hileyse KESİN. Üzerine yazılmışsa kurtarılmaz (yanlış içerik riski yok). Silinme zamanı USN günlüğünden yazılır.
+    - **Gizlenmiş dosya:** Diskte (MFT'de) olup Windows'un göstermediği ya da normal yolla açılamayan adla ("hile.jar." gibi) saklanan dosyalar ŞÜPHELİ, içeriği hileyse KESİN.
+    - **AmCache:** Windows'un kilitli tuttuğu Amcache.hve diskten okunur. Çalışmış her programın SHA1'i ve sürüm bilgisi (yayıncı, ürün) dosya silinse bile burada kalır. Duran dosyaların içeriği taranır, son 30 günde çalışıp silinenler listelenir, SHA1'i bilinen hile örneğiyle aynı olan KESİN.
+    - **ExLoader:** Dosyanın İÇİNDEKİ sürüm bilgisinden (SwiftSoft LLC + ExLoader) tanınır; adı değiştirilse de yakalanır. Bilgisayarda duruyorsa KESİN; AmCache / kurulum kaydına göre **son 5 gün içinde bulunup silinmişse** KESİN (silinme zamanıyla); daha eskiyse ŞÜPHELİ. Silinmiş exe kurtarılabilirse ya da gölge kopyada duruyorsa içerikten de doğrulanır.
+    - **Gölge kopyalar:** Son 30 günün geri yükleme noktalarında profil klasörlerinin (Masaüstü, İndirilenler, .minecraft, AppData, Temp) eski hali taranır; bugün silinmiş / değişmiş dosyanın eski hali hileyse yakalanır.
+    - **Minecraft'ı başlatan program:** javaw'ı başlatan programın içeriği taranır (hile yükleyicileri oyunu kendileri başlatır).
+    - **Açılışta çalışanlar:** Run anahtarları, Başlangıç klasörü, zamanlanmış görevler, hizmetler ve WMI tüketicilerinin hedef dosyalarının içeriği taranır.
+    - **PowerShell geçmişi:** Elle yazılmış iz silme komutları (USN silme, olay günlüğü temizleme, gölge kopya silme, Prefetch silme) ŞÜPHELİ; jar / DLL indirme komutları BİLGİ (indirilen dosya duruyorsa içeriği taranır).
+    - **USB / harici disk geçmişi:** Takılmış diskler (seri numarası, zaman) BİLGİ; takılı çıkarılabilir diskler taranır.
+    - **Zaman damgası:** Hileli bulunan dosyanın görünen zamanı NTFS'in gerçek kaydından eski ve kesirsizse "zaman damgası oynanmış" notu eklenir (karar değiştirmez).
+  - **Bilinen hile özeti (SHA1):** Doğrulanmış örneklerin özetleri programda kayıtlı; birebir kopya her taramada (silinmiş olup AmCache'te kalanlar dahil) KESİN olur. Yeni doğrulanmış örnekler geldikçe eklenir.
 - **Log Taraması:** Minecraft'ın son günlerdeki kayıt dosyalarına bakar. Hangi modlarla oynandığını oradan çıkarır. Logdaki her mod kimliği için jar'ın nerede olduğunu bulur; oyunun klasöründe yoksa (silinmiş / taşınmış) cihazın geri kalanında (Masaüstü, İndirilenler, Belgeler, geçici klasör, başlatıcı klasörleri) **aynı kimlikli kopyaları** arar ve onların kodunu da tarar. Kopya hile / yasaklı / şüpheli çıkarsa log satırı da işaretlenir ("Nereden" ve "Cihazdaki aynı kimlikli kopyalar" satırları).
   - Arama **tüm sürücülerde** yapılır (Geri Dönüşüm Kutusu dahil) ve jar'ın **içeriğine** bakar: uzantısı değiştirilmiş jar'lar (`notes.png` gibi) ve zip / modpack / başka bir jar'ın **içine saklanmış** jar'lar da bulunur.
   - Oyunun klasöründeki jar **log tarihinden sonra değiştirilmişse** (oynadıktan sonra temiz sürümle değiştirilmiş olabilir) aynı arama yine yapılır; klasördeki dosya temiz ama birebir aynı kimlikli kopya hileyse log işaretlenir.
@@ -114,8 +126,12 @@ Sol menüden bir kategori seçin (örneğin **Mod Taraması**) ve sayfanın üst
 - **Aktif Client:** Şu an çalışan Minecraft'ı inceler: hangi sürüm, hangi başlatıcı, hangi dosyaları kullanıyor, içine bir şey enjekte edilmiş mi.
 - **Bluetooth / USB:** Bilgisayara takılmış cihazların listesi (bilgi amaçlı).
 - **Prefetch:** Windows, çalıştırılan programların kaydını tutar. Yakın zamanda çalıştırılıp sonra silinmiş hile programlarını buradan yakalar.
+  - Java'nın (adı değiştirilmiş olsa da) açılışta yüklediği **DLL'ler de** içerikten taranır (glfw / OpenAL vekili gibi yerel hileler). Prefetch kaydı olan her programın kendisi de taranır (ExLoader gibi yükleyiciler).
+  - Java'nın yükleyip artık diskte olmayan jar / DLL'ler ve Minecraft'ın java/javaw dışında adlı bir programda çalışması BİLGİ olarak listelenir.
 - **Olay Görüntüleyicisi:** Windows kayıtlarında, izleri silmek için yapılan işlemleri arar.
 - **DLL / Yerel Modül:** Oyunun içine sonradan yüklenmiş hile dosyalarını (DLL) arar. DLL'ler **adına değil işlevine** göre değerlendirilir:
+  - **Dosyasız (bellekten yüklenen) Java kodu:** javaw belleğindeki üçüncü taraf sınıflar, diskteki tüm Minecraft jar'larıyla karşılaştırılır. Hiçbir jar'da olmayanlar (VDS / webhook'tan çekilip doğrudan belleğe yüklenenler) paketlerine göre gruplanıp Mod Taraması motoruyla (şifre çözme dahil) taranır; yalnızca kodu YASAKLI / KESİN çıkanlar yazılır.
+  - Bellek taraması, adı değiştirilmiş Java süreçlerini de Java motorunun dışa aktarımından tanıyıp tarar.
   - **Kütüphane taklidi:** Minecraft'ın kendi kütüphanesi (`glfw.dll`, `OpenAL.dll`, `lwjgl.dll`) gibi davranıp gerçeğini içinde taşıyan / ona yönlendiren sahte DLL. Gerçek kütüphane Java'ya bağlanmaz, menü çizmez, sahte tıklama göndermez.
   - **Oyun içi hile iskeleti:** Java'ya bağlanma + oyun üstü menü (ImGui) + sahte tıklama / tuş dinleme.
   - **Ayar yazılarının anlattığı işlev:** Modül adı "Drift Lock" ya da "Pulse Gate" olsa bile ayar yazıları ("Reaction (ms)", "Skip teammates", "Sword / Axe only", "Hit Window") işlevi ele verir.
@@ -126,6 +142,8 @@ Sol menüden bir kategori seçin (örneğin **Mod Taraması**) ve sayfanın üst
   - Bellekte bulunan **Java sınıf baytlarını** adına değil **davranışına** göre inceler. Diske hiç yazılmadan internetten / VDS'den çekilip yüklenen sınıflar da böyle yakalanır ("BELLEKTE HİLE SINIFI"). Sınıf Java dışından (bir DLL'den) tanımlanmışsa KESİN, Java yığınındaysa ŞÜPHELİ yazar; Mod Taraması o sınıfı içeren bir dosya bulmadıysa sınıf dosyasız yüklenmiştir.
   - Dosyasız bellekte çalışan thread'leri (unbacked thread) ve stringlerin geldiği, javaw'a yüklü DLL'leri de listeler; her DLL'in dosyası tam analizden geçer.
 - **Tarayıcı Geçmişi:** İnternetten indirilen dosyaları kontrol eder. **Şifrelerinize ve çerezlerinize dokunmaz.** Listede önce işaretli satırlar (hile / yasaklı / şüpheli içerikli indirme, hile sitesi, hile indirilen site), sonra **tüm indirmeler** ve **ziyaret edilen tüm siteler** (site başına bir satır, son ziyarete göre) gösterilir. İşaretsiz satırlar yalnızca ekranda görünür; kaydedilen rapora yazılmaz.
+  - **Önbellekteki hile dosyaları:** İndirilenler'den silinen dosyanın önbellekteki kopyası taranır: Chrome / Edge / Brave / Opera ve **Discord** önbelleği, Firefox önbelleği ve WinINet önbelleği (hile yükleyicileri yükünü buraya indirir). Yük önbellek girdisinden ayıklanıp içeriği taranır; kaynak adresi bulunursa yazılır.
+  - **İndirme kaynağı:** İndirilen dosyanın içeriği hile / şüpheli çıkarsa Windows'un eklediği Zone.Identifier kaydından **nereden indirildiği** (Discord / Telegram / site adresi ve yönlendiren sayfa) yazılır. Tarayıcı indirme satırlarına da kaynak eklenir.
 - **Journal Geçmişi:** Windows'un dosya değişiklik kaydına bakar. Yakın zamanda silinen ya da adı değiştirilen hile dosyalarını yakalar. Ayrıca:
   - **Çalıştırma geçmişi:** BAM (tüm hesaplar), UserAssist, MUICache, Uyumluluk Yardımcısı, PCA (Windows 11), atlama listeleri ve ShellBags okunur. Bu kayıtlardaki dosya hâlâ duruyorsa **içeriği** taranır (hileyse kararı içerik verir). Son 30 günde çalıştırılıp silinmiş dosyalar ve açılıp silinmiş klasörler BİLGİ olarak listelenir (adlar karar vermez).
   - **İz silme:** Sistem sürücüsünün USN günlüğünün silinip yeniden oluşturulması ya da kapatılması, olay günlüğünün temizlenmesi (Sistem 104 / Güvenlik 1102), Prefetch klasörünün temizlenmesi ve kısa sürede **toplu** silinen Prefetch / Son kullanılanlar / Minecraft log kayıtları ŞÜPHELİ. Prefetch'in kapalı olması ve az sayıda silme BİLGİ (optimizasyon araçları ve Windows da yapar). Minecraft'ın kendi log sıkıştırması sayılmaz.
@@ -187,6 +205,8 @@ Sol alttaki **"Raporu kaydet"** düğmesine basın ve kaydedeceğiniz yeri seçi
 - **CSV:** Excel'de tablo olarak açılır.
 - **JSON:** Başka programlar için.
 - **TXT:** Düz metin.
+
+**"Kanıt özetini kopyala"** düğmesi (Raporu kaydet'in altında) Minecraft adını, sonuç sayılarını ve KESİN / YASAKLI bulguları kısa kanıtlarıyla tek mesajlık metin olarak panoya kopyalar. Ban kanıt kanalına oyuncu adı ve ekran görüntüleriyle birlikte tek mesajda yapıştırın; ayrıntı kaydedilen rapordadır.
 
 ---
 

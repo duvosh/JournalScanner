@@ -75,7 +75,129 @@ pub fn analyze(d: &[u8]) -> Analysis {
 }
 
 /// Tam analiz; yalnızca güvenilir karar çıkarsa sonuç döner.
+/// Doğrulanmış hile örneklerinin SHA1 özetleri (dosya adı değil İÇERİK özeti; AmCache de aynı
+/// özeti tuttuğundan silinmiş dosyalar da eşleşir). Yalnızca gerçek, doğrulanmış örnekler.
+pub const KNOWN_CHEATS: &[(&str, &str)] = &[
+    (
+        "7bd7975159abdf84d0d7823d07543890890c5602",
+        "619 Client GLFW vekil DLL'i (oyunun içine yüklenen hile)",
+    ),
+    (
+        "c936d6f7d6cc059d6982e673a9ad11f1a3f5bffa",
+        "Prestige istemcisi yerel kodu",
+    ),
+    ("dcec98dc004d142a434cb7b82a47553d1fc6b52e", "Argon hile istemcisi"),
+    (
+        "d44918bcc9a5616a724edf121c2979231f148446",
+        "Sahte AppleSkin (tetikleyici hile kodu gizlenmiş)",
+    ),
+];
+
+pub fn known_cheat(sha1: &str) -> Option<&'static str> {
+    let l = sha1.to_ascii_lowercase();
+    KNOWN_CHEATS.iter().find(|(h, _)| *h == l).map(|(_, n)| *n)
+}
+
+/// Sürüm kaynağındaki bir alanın değeri: dosyanın İÇİNDEN okunur (diskteki addan bağımsız).
+pub fn pe_version_value(d: &[u8], key: &str) -> Option<String> {
+    let k: Vec<u8> = format!("{}\0", key)
+        .encode_utf16()
+        .flat_map(|c| c.to_le_bytes())
+        .collect();
+    let mut from = 0;
+    while let Some(off) = memchr::memmem::find(&d[from..], &k) {
+        let st = from + off;
+        // VS_VERSIONINFO String yapısı: anahtar 2 bayt hizalı ve önünde wType (0/1) bulunur.
+        let mut i = st + k.len();
+        while i + 1 < d.len() && d[i] == 0 && d[i + 1] == 0 && i < st + k.len() + 8 {
+            i += 2;
+        }
+        let mut w = Vec::new();
+        while i + 1 < d.len() && w.len() < 160 {
+            let c = u16::from_le_bytes([d[i], d[i + 1]]);
+            if c == 0 {
+                break;
+            }
+            w.push(c);
+            i += 2;
+        }
+        let v = String::from_utf16_lossy(&w).trim().to_string();
+        if !v.is_empty() && !v.contains('\u{FFFD}') && v.chars().all(|c| !c.is_control()) {
+            return Some(v);
+        }
+        from = st + 2;
+    }
+    None
+}
+
+/// Bilinen hile yükleyici programları: kimlik dosyanın İÇİNDEKİ sürüm bilgisinden (şirket +
+/// ürün birlikte) çıkarılır; yalnızca ad tutması yetmez.
+pub fn loader_identity(d: &[u8]) -> Option<(String, StrList)> {
+    if !d.starts_with(b"MZ") {
+        return None;
+    }
+    let company = pe_version_value(d, "CompanyName").unwrap_or_default();
+    let fields: Vec<(&str, String)> = [
+        "ProductName",
+        "InternalName",
+        "LegalTrademarks",
+        "OriginalFilename",
+        "FileDescription",
+    ]
+    .iter()
+    .filter_map(|k| pe_version_value(d, k).map(|v| (*k, v)))
+    .collect();
+    let exl = |v: &str| {
+        let l = v.to_ascii_lowercase();
+        l == "exloader" || l == "exloader.exe" || l.starts_with("exloader ") || l.starts_with("exloader_")
+    };
+    if company.to_ascii_lowercase().contains("swiftsoft") && fields.iter().any(|(_, v)| exl(v)) {
+        let mut ev = vec![format!("Sürüm bilgisi CompanyName : {}", company)];
+        for (k, v) in &fields {
+            ev.push(format!("Sürüm bilgisi {:<16}: {}", k, v));
+        }
+        if let Some(v) = pe_version_value(d, "ProductVersion") {
+            ev.push(format!("Sürüm bilgisi ProductVersion    : {}", v));
+        }
+        ev.push(
+            "ExLoader: oyunlara (Minecraft dahil) hile yükleyen program; 'Delete ExLoader' ile izlerini silebilir"
+                .to_string(),
+        );
+        return Some(("Hile yükleyici: ExLoader (SwiftSoft LLC)".to_string(), ev));
+    }
+    None
+}
+
+/// İçerik kimliği: bilinen hile özeti ya da hile yükleyici sürüm bilgisi.
+pub fn identity_hit(d: &[u8]) -> Option<NativeHit> {
+    if !d.starts_with(b"MZ") && !d.starts_with(b"PK") {
+        return None;
+    }
+    let sha = crate::util::sha1_hex(d);
+    if let Some(n) = known_cheat(&sha) {
+        let rows = vec![format!("SHA1 {} = doğrulanmış hile örneği: {}", sha, n)];
+        return Some(NativeHit {
+            rank: 3,
+            label: format!("Bilinen hile dosyası: {}", n),
+            explain: "dosyanın SHA1 özeti doğrulanmış bir hile örneğiyle birebir aynı".to_string(),
+            report: rows.clone(),
+            rows,
+        });
+    }
+    let (label, rows) = loader_identity(d)?;
+    Some(NativeHit {
+        rank: 3,
+        explain: "dosyanın içindeki sürüm bilgisi bilinen bir hile yükleyiciye ait".to_string(),
+        label,
+        report: rows.clone(),
+        rows,
+    })
+}
+
 pub fn native_assess(d: &[u8]) -> Option<NativeHit> {
+    if let Some(h) = identity_hit(d) {
+        return Some(h);
+    }
     if !prefilter(d) {
         return None;
     }
@@ -121,4 +243,51 @@ pub fn hit_of(a: &Analysis) -> Option<NativeHit> {
         rows,
         report,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vs(pairs: &[(&str, &str)]) -> Vec<u8> {
+        let mut d = b"MZ".to_vec();
+        d.resize(256, 0);
+        for (k, v) in pairs {
+            d.extend_from_slice(&[0x30, 0, 0x10, 0, 1, 0]);
+            d.extend(format!("{}\0", k).encode_utf16().flat_map(|c| c.to_le_bytes()));
+            if d.len() % 4 != 0 {
+                d.extend_from_slice(&[0, 0]);
+            }
+            d.extend(format!("{}\0", v).encode_utf16().flat_map(|c| c.to_le_bytes()));
+            if d.len() % 4 != 0 {
+                d.extend_from_slice(&[0, 0]);
+            }
+        }
+        d
+    }
+
+    #[test]
+    fn exloader_identity_from_version_info() {
+        let d = vs(&[
+            ("CompanyName", "SwiftSoft LLC"),
+            ("FileDescription", "Unified library of game modifications"),
+            ("InternalName", "ExLoader"),
+            ("ProductName", "ExLoader"),
+        ]);
+        assert_eq!(pe_version_value(&d, "CompanyName").as_deref(), Some("SwiftSoft LLC"));
+        let (label, ev) = loader_identity(&d).unwrap();
+        assert!(label.contains("ExLoader"));
+        assert!(ev.iter().any(|l| l.contains("SwiftSoft")));
+        assert_eq!(identity_hit(&d).unwrap().rank, 3);
+        // aynı ürün adı başka şirketle: eşleşmez; şirket tek başına: eşleşmez
+        assert!(loader_identity(&vs(&[("CompanyName", "Other"), ("ProductName", "ExLoader")])).is_none());
+        assert!(loader_identity(&vs(&[("CompanyName", "SwiftSoft LLC"), ("ProductName", "IndexLoader")])).is_none());
+        assert!(loader_identity(b"PK\x03\x04").is_none());
+    }
+
+    #[test]
+    fn known_hashes() {
+        assert!(known_cheat("7BD7975159ABDF84D0D7823D07543890890C5602").is_some());
+        assert!(known_cheat("0000000000000000000000000000000000000000").is_none());
+    }
 }

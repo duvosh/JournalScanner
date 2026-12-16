@@ -640,30 +640,7 @@ pub fn pe_has_embedded_sig(path: &str) -> bool {
 
 /// Sürüm kaynağındaki OriginalFilename (dosyanın İÇİNDEN okunur, diskteki addan bağımsız).
 pub fn pe_original_filename(data: &[u8]) -> Option<String> {
-    let key: Vec<u8> = "OriginalFilename\0"
-        .encode_utf16()
-        .flat_map(|c| c.to_le_bytes())
-        .collect();
-    let k = memchr::memmem::find(data, &key)?;
-    let mut i = k + key.len();
-    while i + 1 < data.len() && data[i] == 0 && data[i + 1] == 0 {
-        i += 2;
-    }
-    let mut w = Vec::new();
-    while i + 1 < data.len() && w.len() < 128 {
-        let c = u16::from_le_bytes([data[i], data[i + 1]]);
-        if c == 0 {
-            break;
-        }
-        w.push(c);
-        i += 2;
-    }
-    let s = String::from_utf16_lossy(&w).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
+    crate::native::pe_version_value(data, "OriginalFilename")
 }
 
 pub fn utf16_or_utf8(b: &[u8]) -> String {
@@ -2679,8 +2656,9 @@ fn guard(o: &mut Out, name: &str, f: &mut dyn FnMut(&mut Out)) {
     }
 }
 
-/// Genel Tarama (Disk Taraması) bütünlük bölümü: 1, 2, 5, 9, 10.
-pub fn scan_integrity(progress: Option<StrProgress>, stop: Option<&StopFlag>) -> ForensicScan {
+/// Genel Tarama (Disk Taraması) bütünlük + derin analiz bölümü. `full`: tüm diskler taranıyor
+/// (takılı USB diskler zaten kapsanır).
+pub fn scan_integrity(progress: Option<StrProgress>, stop: Option<&StopFlag>, full: bool) -> ForensicScan {
     let say = |m: &str| {
         if let Some(p) = progress {
             p(m);
@@ -2711,9 +2689,16 @@ pub fn scan_integrity(progress: Option<StrProgress>, stop: Option<&StopFlag>) ->
             guard(&mut o, G_DRV, &mut check_drivers);
         }
     }
+    if !stopped() {
+        crate::deep::scan_deep(&mut o, full, &stopped, &say);
+    }
     if stopped() {
         o.notes.push("Bütünlük taraması durduruldu; sonuçlar eksik.".into());
     }
+    o.notes.push(
+        "SRUM veritabanı (ESE biçimi) bu sürümde okunmaz; AmCache ham NTFS ile okunur (bekleyen günlük kayıtları uygulanmaz)."
+            .into(),
+    );
     o.finish("I")
 }
 

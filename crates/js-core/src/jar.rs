@@ -5707,6 +5707,13 @@ pub fn scan_jar(path: &str) -> ScanResult {
 pub fn scan_native_file(path: &str, data: &[u8]) -> ScanResult {
     let mut r = new_result(&path_basename(path), data, path);
     r.kind = "Yerel program (PE)".to_string();
+    if let Some(h) = crate::native::identity_hit(data) {
+        r.findings.push(native_finding(&h, ""));
+        r.rank = 3;
+        r.verdict = verdict_by_rank(3);
+        r.relevant = true;
+        return r;
+    }
     let mut ex = String::new();
     let mut evd: StrList = Vec::new();
     if pe_injector_check(data, &mut ex, &mut evd) {

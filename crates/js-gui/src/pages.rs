@@ -39,6 +39,7 @@ pub fn pf_tag(category: &str) -> char {
     match category {
         "KESIN_HILE" => 'k',
         "YASAKLI_ISLEV" => 'y',
+        "BILGI" => 'i',
         _ => 's',
     }
 }

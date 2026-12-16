@@ -753,6 +753,8 @@ pub fn parse_args(args: &[String]) -> (Config, bool) {
             cfg.pid = atoi(&a[6..]);
         } else if l.starts_with("--log=") {
             cfg.log_path = a[6..].to_string();
+        } else if l.starts_with("--classdump=") {
+            cfg.class_dump = a[12..].to_string();
         } else if l.starts_with("--dump=") {
             cfg.dump_dir = a[7..].to_string();
         } else if l == "--nohooks" {

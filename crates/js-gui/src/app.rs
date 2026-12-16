@@ -270,6 +270,99 @@ impl App {
         self.foot = (s.into(), tag);
     }
 
+    /// Ban kanıt kanalı için tek mesajlık özet (Discord sınırı için kısa tutulur).
+    pub fn evidence_summary(&self) -> String {
+        use crate::model::PAGES;
+        let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for f in &self.logs.files {
+            if let Some(u) = &f.user {
+                names.insert(u.clone());
+            }
+        }
+        let mut lines = vec![
+            format!(
+                "**JournalScanner {} - kanıt özeti** ({})",
+                env!("CARGO_PKG_VERSION"),
+                js_core::util::fmt_dt(Some(js_core::util::now_epoch()))
+            ),
+            format!(
+                "Minecraft adı: {}",
+                if names.is_empty() {
+                    "(loglarda bulunamadı)".to_string()
+                } else {
+                    names.iter().cloned().collect::<Vec<_>>().join(", ")
+                }
+            ),
+        ];
+        let (mut nk, mut ny, mut ns) = (0, 0, 0);
+        let mut items: Vec<String> = Vec::new();
+        for p in PAGES {
+            let rows = &self.ld[p.idx()].rows;
+            for r in rows.iter().filter(|r| r.parent.is_empty()) {
+                match r.tag {
+                    'k' => nk += 1,
+                    'y' => ny += 1,
+                    's' => {
+                        ns += 1;
+                        continue;
+                    }
+                    _ => continue,
+                }
+                let mut it = format!(
+                    "- [{}] {}: {}",
+                    if r.tag == 'k' {
+                        "KESİN HİLE"
+                    } else {
+                        "YASAKLI İŞLEV"
+                    },
+                    p.name(),
+                    js_core::util::uslice(&r.text, 90)
+                );
+                if !r.v2.is_empty() {
+                    it.push_str(&format!("\n  Konum: {}", js_core::util::uslice(&r.v2, 120)));
+                }
+                if let Some(d) = self.detail_lines(p, &r.iid) {
+                    for x in d
+                        .iter()
+                        .map(|x| x.trim())
+                        .filter(|x| {
+                            [
+                                "Kanıt",
+                                "İçerik",
+                                "SHA1",
+                                "Silinme",
+                                "kaynağı",
+                                "Karar",
+                                "Sürüm bilgisi",
+                            ]
+                            .iter()
+                            .any(|k| x.contains(k))
+                                && x.len() > 12
+                        })
+                        .take(2)
+                    {
+                        it.push_str(&format!("\n  {}", js_core::util::uslice(x, 140)));
+                    }
+                }
+                items.push(it);
+            }
+        }
+        lines.push(format!("Sonuç: {} kesin · {} yasaklı · {} şüpheli", nk, ny, ns));
+        let mut out = lines.join("\n");
+        for it in items {
+            if out.len() + it.len() + 60 > 1900 {
+                out.push_str("\n- ... (devamı kaydedilen raporda)");
+                break;
+            }
+            out.push('\n');
+            out.push_str(&it);
+        }
+        if nk + ny == 0 {
+            out.push_str("\nKESİN / YASAKLI bulgu yok.");
+        }
+        out
+    }
+
     pub fn copy_text(&mut self, ctx: &egui::Context, s: &str) {
         ctx.copy_text(s.to_string());
         self.set_foot(format!("Panoya kopyalandı: {}", utail(s, 90)), 'x');
@@ -861,6 +954,21 @@ impl App {
             .inner;
         if save.clicked() {
             self.save_report();
+        }
+        let ev = ui
+            .with_layout(Layout::top_down_justified(Align::Center), |ui| {
+                widgets::button_w(ui, Some(Icon::Copy), "Kanıt özetini kopyala", widgets::Kind::Ghost, true)
+                    .on_hover_text("Oyuncu adı + KESİN / YASAKLI bulgular ve kanıtları: ban kanıt kanalına tek mesaj olarak yapıştırılır")
+            })
+            .inner;
+        if ev.clicked() {
+            let t = self.evidence_summary();
+            let ctx = ui.ctx().clone();
+            self.copy_text(&ctx, &t);
+            self.set_foot(
+                "Kanıt özeti panoya kopyalandı (ekran görüntüleriyle birlikte tek mesajda paylaşın).",
+                'x',
+            );
         }
         if !self.is_admin {
             let r = ui

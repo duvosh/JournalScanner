@@ -705,16 +705,21 @@ pub fn scan_prefetch(ev: Option<&EventResult>, stop: Option<&StopFlag>) -> Prefe
         if java {
             out.java_pf += 1;
         }
+        let exe_up = py_upper(&pf.exe);
         for rawp in &pf.filenames {
             let up = py_upper(rawp);
             let ext = ext_lower_nt(&up);
             if has(&up, "\\WINDOWS\\") {
                 continue;
             }
-            if SKIP_EXT.contains(&ext.as_str()) {
+            // Programın kendisi (ExLoader gibi yükleyiciler) ve Java'nın yüklediği DLL'ler
+            // (glfw vekili gibi yerel hileler) de içerikten taranır.
+            let main_exe = !exe_up.is_empty() && ends(&up, &format!("\\{}", exe_up));
+            let java_native = java && (ext == ".dll" || ext == ".exe");
+            if SKIP_EXT.contains(&ext.as_str()) && !main_exe && !java_native {
                 continue;
             }
-            if !java && ext != ".jar" {
+            if !java && ext != ".jar" && !main_exe {
                 continue;
             }
             let local = resolve_nt_path(rawp);
@@ -793,6 +798,52 @@ pub fn scan_prefetch(ev: Option<&EventResult>, stop: Option<&StopFlag>) -> Prefe
             }
         }
     }
+    // Java'nın açılışta yükleyip artık diskte OLMAYAN dosyaları (silinmiş jar / DLL izleri).
+    for pf in &pfs {
+        if !is_java_prefetch(pf) {
+            continue;
+        }
+        let mut gone: StrList = Vec::new();
+        for rawp in &pf.filenames {
+            let up = py_upper(rawp);
+            if has(&up, "\\WINDOWS\\") {
+                continue;
+            }
+            let ext = ext_lower_nt(&up);
+            if ![".jar", ".dll", ".exe", ".zip", ".class"].contains(&ext.as_str()) {
+                continue;
+            }
+            let local = resolve_nt_path(rawp);
+            if !local.is_empty() && !is_file(&local) && !gone.contains(&local) {
+                gone.push(local);
+            }
+        }
+        if !gone.is_empty() {
+            out.findings.push(mk(
+                "BILGI",
+                &format!("Java'nın yüklediği {} dosya artık diskte YOK", gone.len()),
+                &format!(
+                    "{} ({}) çalışırken bu jar / DLL dosyalarını yüklemiş; dosyalar sonradan silinmiş ya da taşınmış                      (eski mod sürümü de olabilir; adlar karar değildir, oyuncuya sorun).",
+                    pf.exe, pf.name
+                ),
+                pf,
+                &gone,
+                None,
+            ));
+        }
+        let exe = py_upper(&pf.exe);
+        let lw = pf.filenames.iter().any(|f| has(&py_upper(f), "LWJGL"));
+        if exe != "JAVAW.EXE" && exe != "JAVA.EXE" && lw {
+            out.findings.push(mk(
+                "BILGI",
+                &format!("Minecraft Java motoruyla '{}' adlı programda çalışmış", pf.exe),
+                "Bu programın Prefetch kaydı Java motorunu (jvm.dll) ve LWJGL'yi yüklediğini gösteriyor:                  Minecraft java/javaw yerine başka adlı bir programın içinde çalıştırılmış (bazı başlatıcılar da                  böyle yapar; programın içeriği ayrıca taranır).",
+                pf,
+                &[],
+                None,
+            ));
+        }
+    }
     let mut fs = 0;
     if let Some(ev) = ev {
         for e in &ev.findings {
@@ -825,6 +876,8 @@ pub fn scan_prefetch(ev: Option<&EventResult>, stop: Option<&StopFlag>) -> Prefe
             0
         } else if c == "YASAKLI_ISLEV" {
             1
+        } else if c == "BILGI" {
+            3
         } else {
             2
         }
@@ -841,6 +894,8 @@ pub fn prefetch_rank(pr: &PrefetchResult) -> i32 {
             3
         } else if f.category == "YASAKLI_ISLEV" {
             2
+        } else if f.category == "BILGI" {
+            0
         } else {
             1
         };

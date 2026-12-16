@@ -56,6 +56,9 @@ pub fn cat_tr(c: &str) -> String {
     if c == "SUPHELI" {
         return "ŞÜPHELİ".to_string();
     }
+    if c == "BILGI" {
+        return "BİLGİ".to_string();
+    }
     c.to_string()
 }
 

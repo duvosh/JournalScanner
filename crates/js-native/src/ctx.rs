@@ -47,6 +47,8 @@ pub struct Config {
     pub pid: u32,
     pub log_path: String,
     pub dump_dir: String,
+    /// Bellekteki Java sınıflarının dökümü (js-core tam jar analizi için).
+    pub class_dump: String,
     pub analyze_one: String,
     pub roots: Vec<String>,
 }

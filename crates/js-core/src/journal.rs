@@ -265,6 +265,8 @@ struct JEntry {
     when: String,
     source: String,
     t: f64,
+    /// USN dosya kimliği (MFT kayıt no + sıra no); Recent kayıtlarında 0.
+    frn: u64,
 }
 
 fn read_recent(dir: &str, cutoff: f64, out: &mut Vec<JEntry>) {
@@ -301,6 +303,7 @@ fn read_recent(dir: &str, cutoff: f64, out: &mut Vec<JEntry>) {
                 String::new()
             },
             source: "Recent (.lnk)".to_string(),
+            frn: 0,
         });
     }
 }
@@ -314,6 +317,7 @@ const USN_REASON_RENAME_NEW_NAME: u32 = 0x2000;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 struct UsnRec {
+    frn: u64,
     parent_frn: u64,
     time_stamp: i64,
     reason: u32,
@@ -336,6 +340,7 @@ fn parse_usn_buffer(buf: &[u8]) -> Option<(i64, Vec<UsnRec>)> {
             break;
         }
         let major = rd16(rec.get(4..).unwrap_or(&[]));
+        let frn = rd64(rec.get(8..).unwrap_or(&[]));
         let (parent, ts, reason, nlen, noff) = if major == 3 {
             (
                 rd64(rec.get(24..).unwrap_or(&[])),
@@ -361,6 +366,7 @@ fn parse_usn_buffer(buf: &[u8]) -> Option<(i64, Vec<UsnRec>)> {
             None => String::new(),
         };
         recs.push(UsnRec {
+            frn,
             parent_frn: parent,
             time_stamp: ts,
             reason,
@@ -504,6 +510,12 @@ pub fn usn_query(drive: char) -> Result<(u64, i64, i64), u32> {
     usn_win::usn_query(drive)
 }
 
+/// Seçilen dosyaların USN olayları ve MFT kimlikleri (Windows): (yol, eylem, zaman, kimlik).
+#[cfg(windows)]
+pub fn usn_collect_frn(drive: char, cutoff: f64, want: &dyn Fn(&str, u32) -> bool) -> Vec<(String, String, f64, u64)> {
+    usn_win::usn_collect_frn(drive, cutoff, want)
+}
+
 /// Seçilen dosyaların USN olayları (Windows): (yol, eylem, zaman).
 #[cfg(windows)]
 pub fn usn_collect(drive: char, cutoff: f64, want: &dyn Fn(&str, u32) -> bool) -> Vec<(String, String, f64)> {
@@ -636,6 +648,17 @@ mod usn_win {
         out.into_iter().map(|e| (e.path, e.action, e.t)).collect()
     }
 
+    pub fn usn_collect_frn(
+        drive: char,
+        cutoff: f64,
+        want: &dyn Fn(&str, u32) -> bool,
+    ) -> Vec<(String, String, f64, u64)> {
+        let mut out = Vec::new();
+        let mut errs = Vec::new();
+        read_usn_volume_with(drive, cutoff, want, &mut out, &mut errs, Some(true));
+        out.into_iter().map(|e| (e.path, e.action, e.t, e.frn)).collect()
+    }
+
     fn read_usn_volume_with(
         drive: char,
         cutoff: f64,
@@ -762,6 +785,7 @@ mod usn_win {
                             t: when,
                             when: fmt_dt(Some(when)),
                             source: "USN".to_string(),
+                            frn: rec.frn,
                         },
                     );
                 }

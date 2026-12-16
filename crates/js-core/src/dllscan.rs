@@ -372,6 +372,31 @@ fn parse_lines(log: &str, lines: &[String]) -> DllScanResult {
     r
 }
 
+/// Bellek sınıfı bulgularını DLL sonucuna ekler ve kararı yeniden verir.
+pub fn merge_mem_classes(r: &mut DllScanResult, extra: Vec<DllFinding>, notes: StrList) {
+    r.mem_overview.extend(notes);
+    if extra.is_empty() {
+        return;
+    }
+    let base = r.findings.len();
+    for (i, mut f) in extra.into_iter().enumerate() {
+        f.id = format!("m{}", base + i);
+        r.findings.insert(0, f);
+    }
+    r.kesin = r.kesin.max(r.findings.iter().filter(|f| f.tag == 'k').count() as i32);
+    let y = r.findings.iter().any(|f| f.tag == 'y');
+    r.verdict = if r.kesin != 0 {
+        "KESIN HILE"
+    } else if y {
+        "YASAKLI ISLEV"
+    } else if r.supheli != 0 {
+        "SUPHELI"
+    } else {
+        "TEMIZ"
+    }
+    .to_string();
+}
+
 pub fn dll_finding_is_memory(f: &DllFinding) -> bool {
     let w = katla(&f.r#where).to_uppercase();
     ["BELLEK", "HEAP", "ENJEKSIYON", "UNBACKED"]
@@ -433,6 +458,8 @@ pub fn scan_dll(
     if no_disk {
         cmd.arg("--nodisk");
     }
+    let cls_dir = path_join(&tdir, "cls");
+    cmd.raw_arg(quote_arg(&format!("--classdump={}", cls_dir)));
     for rt in roots {
         if !rt.is_empty() {
             cmd.raw_arg(quote_arg(&format!("--root={}", rt)));
@@ -486,6 +513,13 @@ pub fn scan_dll(
         }
     };
     r = parse_dll_log(&String::from_utf8_lossy(&data));
+    if !stop.is_some_and(|s| s.is_set()) {
+        if let Some(p) = progress {
+            p("Bellekteki dosyasız Java sınıfları tam jar motoruyla inceleniyor...");
+        }
+        let (extra, notes) = crate::memclass::analyze_class_dump(&cls_dir, stop);
+        merge_mem_classes(&mut r, extra, notes);
+    }
     r.duration = now_epoch() - t0;
     if !r.have_tool {
         r.have_tool = true;

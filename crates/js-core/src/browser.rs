@@ -141,6 +141,7 @@ fn cheat_tokens() -> &'static BTreeSet<String> {
             }
         }
         for extra in [
+            "exloader",
             "liquidbounce",
             "wurstclient",
             "meteorclient",
@@ -673,19 +674,22 @@ pub fn scan_browsers(days: i32, progress: Option<StrProgress>, stop: Option<&Sto
     let mut profiles = discover_from_env();
     #[cfg(windows)]
     profiles.extend(discover_profiles());
-    if profiles.is_empty() {
-        s.ran = true;
-        s.notes.push(
-            "Cihazda okunabilir tarayıcı geçmişi bulunamadı (Chrome/Edge/Brave/Opera/Vivaldi/Firefox ...).".to_string(),
-        );
-        return s;
-    }
     let stopped = || stop.is_some_and(|f| f.is_set());
     let say = |m: &str| {
         if let Some(p) = progress {
             p(m);
         }
     };
+    if profiles.is_empty() {
+        s.notes.push(
+            "Cihazda okunabilir tarayıcı geçmişi bulunamadı (Chrome/Edge/Brave/Opera/Vivaldi/Firefox ...).".to_string(),
+        );
+        let (h, n) = crate::webcache::web_traces(days, stop, &say);
+        s.hits.extend(h);
+        s.notes.extend(n);
+        finish_counts(&mut s);
+        return s;
+    }
     let mut seen_browser: BTreeSet<String> = BTreeSet::new();
     let cutoff = if days > 0 {
         now_epoch() - days as f64 * 86400.0
@@ -1050,7 +1054,20 @@ pub fn scan_browsers(days: i32, progress: Option<StrProgress>, stop: Option<&Sto
     s.sites = site_hits.len() as i32;
     site_hits.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     s.hits.extend(site_hits.into_iter().map(|x| x.1));
+    crate::webcache::annotate_download_sources(&mut s.hits);
+    if !stopped() {
+        say("Önbellekler (INetCache, Chromium / Discord, Firefox) ve indirme kaynakları taranıyor...");
+        let (h, n) = crate::webcache::web_traces(days, stop, &say);
+        s.hits.extend(h);
+        s.notes.extend(n);
+    }
+    remove_tree(&tmp);
+    finish_counts(&mut s);
+    s
+}
 
+/// Sayılar, sıralama, kimlikler ve karar.
+fn finish_counts(s: &mut BrowserScan) {
     for h in &s.hits {
         match h.tag {
             'k' => s.kesin += 1,
@@ -1081,8 +1098,6 @@ pub fn scan_browsers(days: i32, progress: Option<StrProgress>, stop: Option<&Sto
     }
     .to_string();
     s.ran = true;
-    remove_tree(&tmp);
-    s
 }
 
 pub fn browser_hit_lines(h: &BrowserHit) -> Vec<String> {
