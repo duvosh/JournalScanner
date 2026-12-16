@@ -772,6 +772,13 @@ pub fn log_lines(lr: &LogScan) -> StrList {
         lr.jars_checked,
         lr.duration
     ));
+    if !lr.device_index.is_empty() {
+        l.push(format!("  {}", lr.device_index));
+        l.push(
+            "  (Logdaki mod kimliğinin jar'ı oyunun klasöründe yoksa / sonradan değiştiyse, tüm sürücülerde birebir aynı kimliği taşıyan jar'lar içerikten bulunup tam güçle tarandı.)"
+                .to_string(),
+        );
+    }
     for e in lr.errors.iter().take(10) {
         l.push(format!("  Not: {e}"));
     }

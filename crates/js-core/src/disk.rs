@@ -2272,6 +2272,7 @@ impl DiskScanner {
             lk(&self.sh).st.denied += 1;
             return;
         }
+        #[cfg(windows)]
         if !streams.is_empty() {
             let _ = catch_unwind(AssertUnwindSafe(|| self.scan_ads(path, &streams)));
         }

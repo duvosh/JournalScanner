@@ -2396,7 +2396,7 @@ fn rw(kind: &str, cls: &str, detail: &str) -> Row {
     }
 }
 
-fn new_result(display: &str, data: &[u8], label: &str) -> ScanResult {
+pub fn new_result(display: &str, data: &[u8], label: &str) -> ScanResult {
     let mut r = ScanResult::default();
     r.file = if label.is_empty() {
         display.to_string()
