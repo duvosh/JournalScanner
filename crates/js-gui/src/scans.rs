@@ -223,7 +223,12 @@ fn event_task(tx: &Tx, app_stop: &StopFlag) -> (EventResult, PrefetchResult) {
 }
 
 fn log_task(tx: &Tx, mods_dir: &str) -> LogScan {
-    match guarded(|| js_core::logs::scan_logs(5, mods_dir, None, None, 0.0)) {
+    let pg = |_d: i32, _t: i32, m: &str| {
+        if m.starts_with("Logdaki") {
+            tx.nav(Page::Log, "cihazda aranıyor…", 'n');
+        }
+    };
+    match guarded(|| js_core::logs::scan_logs(5, mods_dir, None, Some(&pg), 0.0)) {
         Ok(l) => {
             let r: Vec<i32> = l.results.iter().map(|x| x.rank).collect();
             let (t, c) = state_text(&r, "√ temiz");
