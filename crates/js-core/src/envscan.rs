@@ -350,8 +350,10 @@ fn profiles() -> Vec<Profile> {
         let Some(pp) = v.get("ProfileImagePath") else { continue };
         let w: Vec<u16> = pp
             .data
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         let path = expand_env(String::from_utf16_lossy(&w).trim_end_matches('\0'));
         let dw = |k: &str| v.get(k).filter(|x| x.data.len() >= 4).map(|x| rd32(&x.data) as u64);
@@ -542,8 +544,10 @@ fn scan_wsl(c: &mut Ctx, homes: &[String]) {
                     .map(|x| {
                         let w: Vec<u16> = x
                             .data
-                            .chunks_exact(2)
-                            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|c| u16::from_le_bytes(*c))
                             .collect();
                         String::from_utf16_lossy(&w).trim_end_matches('\0').to_string()
                     })

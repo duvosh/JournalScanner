@@ -670,7 +670,7 @@ pub fn utf16_or_utf8(b: &[u8]) -> String {
     let bom = b.len() >= 2 && b[0] == 0xFF && b[1] == 0xFE;
     if bom || (b.len() > 3 && b[1] == 0 && b[3] == 0) {
         let s = if bom { &b[2..] } else { b };
-        let w: Vec<u16> = s.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let w: Vec<u16> = s.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
         return String::from_utf16_lossy(&w);
     }
     let s = b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(b);
@@ -1487,7 +1487,7 @@ fn check_jre(o: &mut Out, roots: &[String], homes: &[String], stop: &dyn Fn() ->
 
 #[cfg_attr(not(windows), allow(dead_code))]
 fn reg_sz(d: &[u8]) -> String {
-    let w: Vec<u16> = d.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let w: Vec<u16> = d.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
     String::from_utf16_lossy(&w).trim_end_matches('\0').to_string()
 }
 
