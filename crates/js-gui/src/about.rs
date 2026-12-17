@@ -8,12 +8,15 @@ use egui::{
 
 /// Rust portu satırının vurgu rengi (temadaki mavi ile karışmasın diye mor).
 const MOR: Color32 = Color32::from_rgb(0xa7, 0x8b, 0xfa);
+/// Discord'un kendi mavisi, koyu temada okunsun diye biraz açılmış.
+const DISCORD: Color32 = Color32::from_rgb(0x8c, 0x96, 0xf8);
 const KAYNAK: &str = "https://github.com/duvofan/JournalScanner";
 
 struct Kisi {
     ad: &'static str,
     roller: &'static [&'static str],
     hesap: &'static str,
+    discord: &'static str,
     url: &'static str,
     renk: Color32,
 }
@@ -23,6 +26,7 @@ const KISILER: [Kisi; 2] = [
         ad: "Jestron",
         roller: &["ANA GELİŞTİRİCİ", "FİKİR"],
         hesap: "jesthub25",
+        discord: "jestron_",
         url: "https://github.com/jesthub25",
         renk: theme::ACCENT,
     },
@@ -30,6 +34,7 @@ const KISILER: [Kisi; 2] = [
         ad: "duvo",
         roller: &["RUST PORTU"],
         hesap: "duvofan",
+        discord: "dduvo",
         url: "https://github.com/duvofan",
         renk: MOR,
     },
@@ -51,11 +56,57 @@ fn pill(ui: &Ui, x: f32, cy: f32, text: &str, c: Color32) -> f32 {
     r.right()
 }
 
-/// Bir kişinin kartı: renkli avatar, ad + rol etiketleri, GitHub hesabı; tüm kart tıklanır.
+/// Discord kullanıcı adı çipi (adın yanında). Tıklanınca ad panoya kopyalanır.
+fn discord_cipi(ui: &Ui, x: f32, cy: f32, ad: &str) {
+    let p = ui.painter();
+    let etiket = p.layout_no_wrap("Discord".into(), theme::sb(9.5), DISCORD);
+    let id = egui::Id::new(("discord_kopya", ad));
+    let simdi = ui.input(|i| i.time);
+    let kopyalandi = ui.data(|d| d.get_temp::<f64>(id)).is_some_and(|t| simdi - t < 1.4);
+    let metin = if kopyalandi {
+        "kopyalandı".to_string()
+    } else {
+        ad.to_string()
+    };
+    let kul = p.layout_no_wrap(metin, FontId::monospace(11.5), theme::TEXT);
+    let w = 8.0 + etiket.size().x + 7.0 + kul.size().x + 9.0;
+    let r = Rect::from_min_size(pos2(x, cy - 10.0), vec2(w, 20.0));
+    let resp = ui.interact(r, id, Sense::click());
+    let hov = resp.hovered();
+    p.rect(
+        r,
+        10.0,
+        mix(theme::SURFACE, DISCORD, if hov { 0.24 } else { 0.15 }),
+        Stroke::new(1.0_f32, mix(theme::SURFACE, DISCORD, if hov { 0.7 } else { 0.4 })),
+        StrokeKind::Inside,
+    );
+    let ex = r.left() + 8.0;
+    let ew = etiket.size().x;
+    p.galley(pos2(ex, cy - etiket.size().y / 2.0), etiket, DISCORD);
+    let renk = if kopyalandi { theme::OK } else { theme::TEXT };
+    p.galley(pos2(ex + ew + 7.0, cy - kul.size().y / 2.0), kul, renk);
+    if hov {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if kopyalandi {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+    }
+    if resp
+        .on_hover_text(format!("Discord: {ad} (tıkla, kopyalansın)"))
+        .clicked()
+    {
+        ui.ctx().copy_text(ad.to_string());
+        ui.data_mut(|d| d.insert_temp(id, simdi));
+    }
+}
+
+/// Bir kişinin kartı: renkli avatar, ad + Discord adı, rol etiketleri, GitHub hesabı.
+/// Kartın tamamı GitHub profilini açar; Discord çipi adı kopyalar.
 fn kisi_karti(ui: &mut Ui, k: &Kisi, gh: Option<&TextureHandle>) {
     let w = ui.available_width();
-    let (r, resp) = ui.allocate_exact_size(vec2(w, 62.0), Sense::click());
-    let hov = resp.hovered();
+    let (r, resp) = ui.allocate_exact_size(vec2(w, 68.0), Sense::click());
+    // Discord çipinin üstündeyken de kart vurgulu kalsın.
+    let hov = ui.rect_contains_pointer(r);
     let p = ui.painter();
     let (fill, kenar) = if hov {
         (mix(theme::SURFACE2, k.renk, 0.07), mix(theme::BORDER, k.renk, 0.55))
@@ -77,19 +128,22 @@ fn kisi_karti(ui: &mut Ui, k: &Kisi, gh: Option<&TextureHandle>) {
     let harf: String = k.ad.chars().next().unwrap_or('?').to_uppercase().collect();
     p.text(c, Align2::CENTER_CENTER, harf, theme::sb(16.0), k.renk);
 
-    // Ad ve rol etiketleri.
+    // Üst satır: ad + Discord adı.
     let x = r.left() + 64.0;
-    let ust = r.center().y - 10.0;
+    let ust = r.center().y - 11.0;
     let ad = p.layout_no_wrap(k.ad.to_string(), theme::sb(14.5), theme::TEXT);
     let ad_w = ad.size().x;
     p.galley(pos2(x, ust - ad.size().y / 2.0), ad, theme::TEXT);
-    let mut bx = x + ad_w + 9.0;
+    discord_cipi(ui, x + ad_w + 10.0, ust, k.discord);
+
+    // Alt satır: rol etiketleri + GitHub hesabı.
+    let alt = r.center().y + 13.0;
+    let mut bx = x;
     for rol in k.roller {
-        bx = pill(ui, bx, ust, rol, k.renk) + 5.0;
+        bx = pill(ui, bx, alt, rol, k.renk) + 5.0;
     }
-    // Alt satır: GitHub hesabı.
     p.text(
-        pos2(x, r.center().y + 11.0),
+        pos2(bx + 5.0, alt),
         Align2::LEFT_CENTER,
         format!("github.com/{}", k.hesap),
         FontId::monospace(11.5),
@@ -119,7 +173,7 @@ fn kisi_karti(ui: &mut Ui, k: &Kisi, gh: Option<&TextureHandle>) {
         }
     }
 
-    if hov {
+    if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if resp.on_hover_text(format!("GitHub profilini aç: {}", k.url)).clicked() {
