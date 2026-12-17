@@ -294,7 +294,7 @@ impl App {
                 }
             ),
         ];
-        let (mut nk, mut ny, mut ns) = (0, 0, 0);
+        let (mut nk, mut ny, mut ns, mut np) = (0, 0, 0, 0);
         let mut items: Vec<String> = Vec::new();
         for p in PAGES {
             let rows = &self.ld[p.idx()].rows;
@@ -308,9 +308,18 @@ impl App {
                     }
                     _ => continue,
                 }
+                let det = self.detail_lines(p, &r.iid);
+                let et = js_core::private::ETIKET;
+                let private = r.tag == 'k'
+                    && (r.text.contains(et) || det.as_ref().is_some_and(|d| d.iter().any(|x| x.contains(et))));
+                if private {
+                    np += 1;
+                }
                 let mut it = format!(
                     "- [{}] {}: {}",
-                    if r.tag == 'k' {
+                    if private {
+                        et
+                    } else if r.tag == 'k' {
                         "KESİN HİLE"
                     } else {
                         "YASAKLI İŞLEV"
@@ -321,12 +330,13 @@ impl App {
                 if !r.v2.is_empty() {
                     it.push_str(&format!("\n  Konum: {}", js_core::util::uslice(&r.v2, 120)));
                 }
-                if let Some(d) = self.detail_lines(p, &r.iid) {
+                if let Some(d) = det {
                     for x in d
                         .iter()
                         .map(|x| x.trim())
                         .filter(|x| {
                             [
+                                "Private",
                                 "Kanıt",
                                 "İçerik",
                                 "SHA1",
@@ -347,7 +357,14 @@ impl App {
                 items.push(it);
             }
         }
-        lines.push(format!("Sonuç: {} kesin · {} yasaklı · {} şüpheli", nk, ny, ns));
+        lines.push(if np > 0 {
+            format!(
+                "Sonuç: {} kesin (bunun {} tanesi PRIVATE HİLE) · {} yasaklı · {} şüpheli",
+                nk, np, ny, ns
+            )
+        } else {
+            format!("Sonuç: {} kesin · {} yasaklı · {} şüpheli", nk, ny, ns)
+        });
         let mut out = lines.join("\n");
         for it in items {
             if out.len() + it.len() + 60 > 1900 {

@@ -89,6 +89,15 @@ Sol menüden bir kategori seçin (örneğin **Mod Taraması**) ve sayfanın üst
 | **Temiz** | Yeşil | Sorun bulunmadı. |
 | **Bilgi** | Gri | Hile kararı değil, sadece bilgi (örneğin takılı bir USB cihazı). |
 
+**PRIVATE HİLE:** Kesin hile kararının yanına eklenen etikettir; yeni bir karar değildir, yalnızca **Kesin hile** çıkan bulgulara eklenir. Hile kendi adıyla yüklenip loglarda görünen bilinen bir client (Meteor, Wurst ...) değilse ve kimliğini / kodunu / yerini **gizliyorsa** bulgunun başlığı `PRIVATE HİLE — ...` olur, altında **Private** satırı gerekçeyi yazar. Gerekçeler dosyanın içinden çıkar, dosya adı kullanılmaz:
+- **Kılık:** Kendini temiz bir mod gibi tanıtıyor (örneğin içinde TriggerBot olan "AppleSkin").
+- **Gizleme / kod gizleme:** Şifreli ya da gizli sınıf, sahte Fabric modülü, uzantısı değiştirilmiş dosya, kodunu bellekte çalıştıran yükleyici (ghost loader), yerel koda (JNIC) çevrilmiş hile modülleri.
+- **Yerel (DLL / EXE) hile, enjeksiyon, dosyasız kod:** Oyunun içine dışarıdan yüklenen, mod listesinde ve loglarda görünmeyen hileler.
+- **İz silme:** Ekran paylaşımı öncesi kendini silen araç taşıyor.
+- **Başka bir dosyanın, ADS'nin içine gizlenmiş ya da Windows'tan gizlenmiş dosya; Minecraft'a bağlı harici program; hile yükleyici (ExLoader).**
+
+Bilinen bir client kılığa girmemiş ve gizlenmemişse etiket eklenmez; bulgu normal **Kesin hile** olarak kalır. **Kanıt özetini kopyala** düğmesi Private bulguları ayrıca sayar ve `[PRIVATE HİLE]` olarak yazar.
+
 **Önemli:** "Şüpheli" bir sonuç, tek başına birinin hile kullandığı anlamına gelmez. Alt paneldeki açıklamayı okuyup karar verin.
 
 **Kesinlik kuralı:** Program, bir dosya hakkında emin olmadan "Kesin hile" demez. Menzil, geri tepme, otomatik vuruş gibi hile davranışları meşru modlarda da görülebilir (ölçek, savaş, görüntü modları). Bu yüzden böyle bir davranış tek başına bulunursa sonuç **Şüpheli** olur; "Kesin hile" için aynı dosyada ikinci, bağımsız bir kanıt gerekir.

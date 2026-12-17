@@ -710,6 +710,12 @@ mod win {
                 };
                 if let Some(k) = known {
                     ev.push(format!("SHA1 eşleşmesi : {}", k));
+                    if rank >= 3 {
+                        ev.push(format!(
+                            "{} Yerel (DLL / EXE) hile: Minecraft'ın mod listesinde ve loglarında görünmez",
+                            crate::private::ISARET
+                        ));
+                    }
                 }
                 o.add(
                     if exl { G_EXL } else { G_AMC },

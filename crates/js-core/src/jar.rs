@@ -125,6 +125,9 @@ pub struct ScanResult {
     pub relevant: bool,
     pub text_encoded: String,
     pub also_at: StrList,
+    /// Gizleme belirtileri (şifreli kod, gizli sınıf, sahte Fabric modülü, uzantı değiştirme):
+    /// tek başına kanıt değildir, notlara taşınmadan önce Private sınıflandırması için saklanır.
+    pub hide: StrList,
 }
 impl Default for ScanResult {
     fn default() -> Self {
@@ -152,6 +155,7 @@ impl Default for ScanResult {
             relevant: true,
             text_encoded: String::new(),
             also_at: Vec::new(),
+            hide: Vec::new(),
         }
     }
 }
@@ -4263,6 +4267,24 @@ const PROOF_KEYS: &[&str] = &[
 const CONCEAL_KEYS: &[&str] = &["obfuscated", "hidden_classes", "encrypted_java", "fake_fabric"];
 
 /// weak_to_notes'tan ÖNCE çağrılır: gizleme belirtileri bulgudan nota çevrilmeden önce toplanır.
+/// Kimlik / kod gizleme belirtileri (Private sınıflandırması için; karar vermez).
+pub fn hide_labels(res: &ScanResult) -> StrList {
+    const HIDE: &[&str] = &[
+        "encrypted_java",
+        "hidden_classes",
+        "fake_fabric",
+        "renamed_jar",
+        "disguised_file",
+    ];
+    let mut out: StrList = Vec::new();
+    for f in &res.findings {
+        if in_list(&f.key, HIDE) && f.category != "BILGI" && !out.contains(&f.label) {
+            out.push(f.label.clone());
+        }
+    }
+    out
+}
+
 pub fn concealment_labels(res: &ScanResult) -> StrList {
     let mut out: StrList = Vec::new();
     for f in &res.findings {
@@ -4664,7 +4686,23 @@ struct NestedArch {
     why: String,
 }
 
+/// Jar / arşiv baytlarının taranması; en üst düzeyde KESİN sonuç Private sınıflandırmasından geçer.
 pub fn scan_jar_bytes(
+    display_name: &str,
+    data_in: &[u8],
+    depth: i32,
+    path_label: &str,
+    disk_mode: bool,
+    stop: Option<&StopFlag>,
+) -> ScanResult {
+    let mut r = scan_jar_bytes_raw(display_name, data_in, depth, path_label, disk_mode, stop);
+    if depth == 0 {
+        crate::private::mark(&mut r);
+    }
+    r
+}
+
+fn scan_jar_bytes_raw(
     display_name: &str,
     data_in: &[u8],
     depth: i32,
@@ -5576,6 +5614,7 @@ pub fn scan_jar_bytes(
     }
 
     let conceal = concealment_labels(&res);
+    res.hide = hide_labels(&res);
     weak_to_notes(&mut res);
     certainty_gate(&mut res, &conceal);
     if verified_plugin {
@@ -5698,13 +5737,21 @@ pub fn scan_jar(path: &str) -> ScanResult {
             vec![rw("hint", "-", &path_basename(path))],
             "dosya",
         );
+        res.hide.push("Uzantısı değiştirilmiş mod dosyası".to_string());
         weak_to_notes(&mut res);
+        crate::private::mark(&mut res);
     }
     res
 }
 
-/// Tek bir DLL / EXE dosyasının taranması (tam yerel analiz).
+/// Tek bir DLL / EXE dosyasının taranması (tam yerel analiz + Private sınıflandırması).
 pub fn scan_native_file(path: &str, data: &[u8]) -> ScanResult {
+    let mut r = scan_native_file_raw(path, data);
+    crate::private::mark(&mut r);
+    r
+}
+
+fn scan_native_file_raw(path: &str, data: &[u8]) -> ScanResult {
     let mut r = new_result(&path_basename(path), data, path);
     r.kind = "Yerel program (PE)".to_string();
     if let Some(h) = crate::native::identity_hit(data) {

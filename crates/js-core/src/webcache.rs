@@ -123,9 +123,21 @@ fn hit(
     t: f64,
     rank: i32,
     reason: &str,
-    detail: StrList,
+    mut detail: StrList,
 ) -> BrowserHit {
     let (verdict, tag) = crate::forensic::tag_of(rank);
+    // PRIVATE HİLE: KESİN içerik kanıtı gizleme gerekçesi taşıyorsa başlık + gerekçe satırı.
+    let pw = if rank >= 3 {
+        crate::private::hit_reasons("", &detail)
+    } else {
+        Vec::new()
+    };
+    let title = if pw.is_empty() {
+        title
+    } else {
+        detail.insert(1.min(detail.len()), format!("  Private          : {}", pw.join("; ")));
+        format!("{} — {}", crate::private::ETIKET, title)
+    };
     BrowserHit {
         kind: kind.to_string(),
         browser: "Önbellek / indirme kaynağı".to_string(),
