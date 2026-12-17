@@ -28,6 +28,44 @@ pub const G_PAR: &str = "Minecraft'ı başlatan program";
 pub const G_AUTO: &str = "Açılışta çalışan";
 pub const G_PS: &str = "PowerShell geçmişi";
 pub const G_USB: &str = "USB / harici disk";
+pub const G_ADS: &str = "Dosya içine gizlenmiş akış (ADS)";
+
+/// Adlandırılmış akış (ADS) içerik adayı mı: boyut aralığı, NTFS meta dosyaları / `$` akışları
+/// hariç; WOF sıkıştırması (CompactOS / compact /exe) yalnızca dosyada WOF etiketi VARSA atlanır
+/// (etiket yoksa aynı adlı akış da incelenir: adla gizlenme işe yaramaz).
+pub fn ads_candidate(num: u64, file_name: &str, stream: &str, size: u64, reparse_tag: u32) -> bool {
+    if num < 24 || !(64..=(96u64 << 20)).contains(&size) || stream.is_empty() {
+        return false;
+    }
+    if stream.starts_with('$') || file_name.starts_with('$') {
+        return false;
+    }
+    !(stream == "WofCompressedData" && reparse_tag == crate::ntfs::REPARSE_WOF)
+}
+
+/// Akışın İÇİNDE yapısal olarak çalıştırılabilir kod var mı (ad / uzantıdan bağımsız):
+/// geçerli PE başlığı, geçerli Java sınıf dosyası ya da içinde .class bulunan zip (jar).
+pub fn ads_code_kind(d: &[u8]) -> Option<&'static str> {
+    if d.len() >= 0x40 && d.starts_with(b"MZ") {
+        let e = u32::from_le_bytes([d[0x3C], d[0x3D], d[0x3E], d[0x3F]]) as usize;
+        if e >= 0x40 && e + 24 <= d.len() && &d[e..e + 4] == b"PE\0\0" {
+            return Some("Windows programı / DLL");
+        }
+    }
+    if d.len() >= 10 && d.starts_with(b"\xCA\xFE\xBA\xBE") {
+        let major = u16::from_be_bytes([d[6], d[7]]);
+        if (45..=80).contains(&major) {
+            return Some("Java sınıf dosyası");
+        }
+    }
+    if d.windows(4).take(64).any(|w| w == b"PK\x03\x04") || d.starts_with(b"\xEF\xBB\xBFPK") {
+        let mut z = crate::zipr::ZipReader::new();
+        if z.open(d) && z.entries().iter().any(|e| e.name.ends_with(".class")) {
+            return Some("Java arşivi (jar)");
+        }
+    }
+    None
+}
 
 /// PowerShell satırı: (metin, kaynak, zaman).
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -210,6 +248,17 @@ mod win {
         r
     }
 
+    struct AdsCand {
+        num: u64,
+        parent: u64,
+        parent_seq: u16,
+        file: String,
+        stream: String,
+        data: Data,
+        size: u64,
+        modified: u64,
+    }
+
     pub struct NtfsCtx {
         pub vol: Option<Vol>,
         pub usn_del: HashMap<u64, (String, f64)>,
@@ -250,7 +299,36 @@ mod win {
         // Ad yalnızca önceliği belirler: son 30 günde silinen HER dosyanın başı okunup türü
         // içerikten anlaşılır (uzantısı değiştirilmiş hileler de).
         let recent = now_epoch() - 30.0 * 86400.0;
+        // ADS: kullanımdaki dosya / klasörlerin adlandırılmış akışları (ham MFT'den, Windows'a sorulmadan).
+        let ads: std::cell::RefCell<Vec<AdsCand>> = std::cell::RefCell::new(Vec::new());
+        let ads_total = std::cell::Cell::new(0usize);
         let keep = |r: &crate::ntfs::Rec| {
+            if r.in_use && !r.streams.is_empty() {
+                for st in &r.streams {
+                    ads_total.set(ads_total.get() + 1);
+                    if !ads_candidate(r.num, &r.name, &st.name, st.size, r.reparse_tag) {
+                        continue;
+                    }
+                    match &st.data {
+                        Data::Resident(v) if !worth_content(&v[..v.len().min(512)]) => continue,
+                        Data::None => continue,
+                        _ => {}
+                    }
+                    let mut a = ads.borrow_mut();
+                    if a.len() < 5000 {
+                        a.push(AdsCand {
+                            num: r.num,
+                            parent: r.parent,
+                            parent_seq: r.parent_seq,
+                            file: r.name.clone(),
+                            stream: st.name.clone(),
+                            data: st.data.clone(),
+                            size: st.size,
+                            modified: r.si.modified,
+                        });
+                    }
+                }
+            }
             !r.is_dir
                 && !r.in_use
                 && size_ok(r.size)
@@ -350,6 +428,102 @@ mod win {
             }
         }
         remove_tree(&tmp);
+        // --- dosya içine gizlenmiş akışlar (ADS) ---
+        let ads = ads.into_inner();
+        let (mut ads_read, mut ads_hits) = (0usize, 0usize);
+        let tmp_ads = make_temp_dir("jsads");
+        let t_ads = now_epoch();
+        for c in &ads {
+            if stop() || ads_read >= 3000 || ads_hits > 100 || now_epoch() - t_ads > 90.0 {
+                break;
+            }
+            let head = match &c.data {
+                Data::Resident(v) => v[..v.len().min(512)].to_vec(),
+                d => match vol.read_head(d, 512) {
+                    Some(h) => h,
+                    None => continue,
+                },
+            };
+            if !worth_content(&head) {
+                continue;
+            }
+            let data = match &c.data {
+                Data::Resident(v) => v.clone(),
+                d => match vol.read_data(d, 96 << 20) {
+                    Some(x) => x,
+                    None => continue,
+                },
+            };
+            ads_read += 1;
+            let file_path = if idx.nodes.contains_key(&c.num) {
+                idx.path_of(c.num)
+            } else {
+                let parent_ok = idx
+                    .nodes
+                    .get(&c.parent)
+                    .is_some_and(|n| n.seq == c.parent_seq || c.parent == 5);
+                let pp = idx.path_of(c.parent);
+                let pp = if parent_ok {
+                    pp
+                } else {
+                    format!("?\\{}", pp.trim_start_matches("?\\"))
+                };
+                format!("{}\\{}", pp.trim_end_matches('\\'), c.file)
+            };
+            let full = format!("{}:{}", file_path, c.stream);
+            let cc = check_bytes(&tmp_ads, ads_read, &format!("{}_{}", c.file, c.stream), &data);
+            let code = ads_code_kind(&data);
+            let mut ev = vec![
+                format!("Akış (ADS)     : {}", full),
+                format!("Ana dosya      : {}", file_path),
+                format!("Akış boyutu    : {} bayt", c.size),
+                format!("MFT kaydı      : #{} (kullanımda)", c.num),
+                "Görünürlük     : Gezgin'de / dosya listesinde ve boyutta GÖRÜNMEZ; ana dosya masum görünür".into(),
+            ];
+            if let Some(k) = code {
+                ev.push(format!(
+                    "Yapı           : akışın içinde {} var (içerikten, addan bağımsız)",
+                    k
+                ));
+            }
+            let (rank, title, reason) = match cc {
+                Some((r, what, cev, sha)) if r >= 1 => {
+                    ev.push(format!("SHA1           : {}", sha));
+                    push_content(&mut ev, &what, cev);
+                    (
+                        r,
+                        format!("Dosya içine gizlenmiş hile: {}", path_basename(&full)),
+                        "dosyanın görünmez ek akışına (ADS) saklanmış içerik hile / şüpheli (tarayıcılardan gizleme)",
+                    )
+                }
+                _ => match code {
+                    Some(k) => (
+                        1,
+                        format!("Dosya içine gizlenmiş {}: {}", k, path_basename(&full)),
+                        "çalıştırılabilir kod bir dosyanın görünmez ek akışına (ADS) saklanmış; meşru programlar kodu böyle saklamaz (gizleme)",
+                    ),
+                    None => continue,
+                },
+            };
+            ads_hits += 1;
+            o.add(
+                G_ADS,
+                rank,
+                &title,
+                &full,
+                filetime_to_epoch(c.modified).unwrap_or(0.0),
+                reason,
+                ev,
+            );
+        }
+        remove_tree(&tmp_ads);
+        o.stats.push(format!(
+            "ADS (dosya içi gizli akış): {} adlandırılmış akış, {} aday, {} tanesi içerikle tarandı, {} bulgu",
+            ads_total.get(),
+            ads.len(),
+            ads_read,
+            ads_hits
+        ));
         // --- gizlenmiş dosyalar (karşılaştırmalı) ---
         let users = py_lower(&path_dirname(&crate::forensic::user_home()));
         let pd = py_lower(&env("ProgramData"));
@@ -1279,6 +1453,72 @@ pub fn scan_deep(o: &mut Out, full: bool, stop: &dyn Fn() -> bool, say: &dyn Fn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mini_zip(name: &str, body: &[u8]) -> Vec<u8> {
+        let crc = crc32fast::hash(body);
+        let n = name.as_bytes();
+        let mut z = Vec::new();
+        z.extend_from_slice(b"PK\x03\x04");
+        z.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        z.extend_from_slice(&crc.to_le_bytes());
+        z.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(n.len() as u16).to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(n);
+        z.extend_from_slice(body);
+        let cd = z.len();
+        z.extend_from_slice(b"PK\x01\x02");
+        z.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        z.extend_from_slice(&crc.to_le_bytes());
+        z.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(n.len() as u16).to_le_bytes());
+        z.extend_from_slice(&[0u8; 12]);
+        z.extend_from_slice(&0u32.to_le_bytes());
+        z.extend_from_slice(n);
+        let cl = z.len() - cd;
+        z.extend_from_slice(b"PK\x05\x06");
+        z.extend_from_slice(&[0, 0, 0, 0, 1, 0, 1, 0]);
+        z.extend_from_slice(&(cl as u32).to_le_bytes());
+        z.extend_from_slice(&(cd as u32).to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z
+    }
+
+    #[test]
+    fn ads_yapi_ve_aday() {
+        // aday seçimi: meta dosyalar / $ akışlar / boyut / WOF
+        assert!(ads_candidate(100, "notlar.txt", "gizli", 5000, 0));
+        assert!(!ads_candidate(11, "x", "gizli", 5000, 0));
+        assert!(!ads_candidate(100, "$UsnJrnl", "$J", 5000, 0));
+        assert!(!ads_candidate(100, "a.txt", "$DATA", 5000, 0));
+        assert!(!ads_candidate(100, "a.txt", "gizli", 10, 0));
+        assert!(!ads_candidate(
+            100,
+            "a.exe",
+            "WofCompressedData",
+            5000,
+            crate::ntfs::REPARSE_WOF
+        ));
+        assert!(ads_candidate(100, "a.exe", "WofCompressedData", 5000, 0)); // etiket yoksa ad işe yaramaz
+                                                                            // yapı: PE
+        let mut pe = vec![0u8; 0x80];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C] = 0x40;
+        pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+        assert_eq!(ads_code_kind(&pe), Some("Windows programı / DLL"));
+        pe[0x41] = b'X';
+        assert_eq!(ads_code_kind(&pe), None); // yalnız "MZ" yetmez
+                                              // Java sınıfı
+        let mut cls = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52];
+        cls.extend_from_slice(&[0u8; 8]);
+        assert_eq!(ads_code_kind(&cls), Some("Java sınıf dosyası"));
+        // jar: içinde .class olan zip; .class olmayan zip (ör. belge) sayılmaz
+        assert_eq!(ads_code_kind(&mini_zip("a/B.class", &cls)), Some("Java arşivi (jar)"));
+        assert_eq!(ads_code_kind(&mini_zip("word/document.xml", b"<x/>")), None);
+        assert_eq!(ads_code_kind(b"[ZoneTransfer]\r\nZoneId=3\r\n"), None);
+    }
 
     #[test]
     fn exloader_and_ps() {

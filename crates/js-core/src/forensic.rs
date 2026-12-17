@@ -71,6 +71,7 @@ pub const G_WIPE: &str = "İz silme";
 pub const G_HSERR: &str = "Java çökme kaydı";
 pub const G_PROC: &str = "Java süreçleri";
 pub const G_DRV: &str = "Çekirdek sürücüleri";
+pub const G_LINK: &str = "Minecraft'a bağlı programlar";
 
 pub fn tag_of(rank: i32) -> (String, char) {
     match rank {
@@ -2010,6 +2011,128 @@ pub mod win {
         out
     }
 
+    /// Hedef süreç (`target`) üzerinde tutamaç açmış BAŞKA süreçler: (sahip PID, erişim hakları).
+    /// Yalnızca `mask` haklarından (bellek okuma / yazma / iş parçacığı oluşturma) en az biri olanlar.
+    /// Sistem tutamaç tablosundan (SystemExtendedHandleInformation) okunur; çekirdek nesne adresi
+    /// gizliyse (yetki yok) her aday tutamaç kopyalanıp hedef PID'e eşitliği sorulur.
+    /// `None`: tablo alınamadı.
+    pub fn handle_holders(target: u32, mask: u32) -> Option<Vec<(u32, u32)>> {
+        use windows::Win32::Foundation::{CloseHandle, DuplicateHandle, DUPLICATE_HANDLE_OPTIONS, HANDLE};
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, GetCurrentProcessId, GetProcessId, OpenProcess, PROCESS_DUP_HANDLE,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Ent {
+            object: usize,
+            pid: usize,
+            handle: usize,
+            access: u32,
+            bt: u16,
+            type_idx: u16,
+            attr: u32,
+            res: u32,
+        }
+        let qsi = js_native::winutil::init_nt().qsi?;
+        // SAFETY: basit sorgu.
+        let me = unsafe { GetCurrentProcessId() } as usize;
+        // SAFETY: yalnızca sorgu hakkıyla açılır; aşağıda kapatılır.
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, target) }.ok()?;
+        let mut buf: Vec<u8> = vec![0u8; 8 << 20];
+        let mut need = 0u32;
+        let mut st: i32 = -1;
+        for _ in 0..8 {
+            // SAFETY: buf yazılabilir ve uzunluğu doğru bildiriliyor.
+            st = unsafe {
+                qsi(
+                    0x40,
+                    buf.as_mut_ptr() as *mut core::ffi::c_void,
+                    buf.len() as u32,
+                    &mut need,
+                )
+            };
+            if st == 0xC000_0004u32 as i32 {
+                let nl = (need as usize + (4 << 20)).max(buf.len() * 2);
+                if nl > (768 << 20) {
+                    break;
+                }
+                buf.resize(nl, 0);
+                continue;
+            }
+            break;
+        }
+        let esz = std::mem::size_of::<Ent>();
+        let res = (|| {
+            if st < 0 || buf.len() < 16 {
+                return None;
+            }
+            let count = usize::from_le_bytes(buf[..8].try_into().ok()?);
+            let cnt = count.min((buf.len() - 16) / esz);
+            // SAFETY: 16 + i * esz + esz <= buf.len() (cnt sınırlandı); hizasız okuma.
+            let at =
+                |i: usize| -> Ent { unsafe { std::ptr::read_unaligned(buf.as_ptr().add(16 + i * esz) as *const Ent) } };
+            let mine = (0..cnt).map(at).find(|e| e.pid == me && e.handle == h.0 as usize)?;
+            let mut out: Vec<(u32, u32)> = Vec::new();
+            let mut srcs: HashMap<usize, Option<HANDLE>> = HashMap::new();
+            for i in 0..cnt {
+                let e = at(i);
+                if e.type_idx != mine.type_idx
+                    || e.pid == me
+                    || e.pid == target as usize
+                    || e.pid <= 4
+                    || e.access & mask == 0
+                {
+                    continue;
+                }
+                let same = if mine.object != 0 {
+                    e.object == mine.object
+                } else {
+                    let src = *srcs.entry(e.pid).or_insert_with(|| {
+                        // SAFETY: yalnızca tutamaç kopyalama hakkı.
+                        unsafe { OpenProcess(PROCESS_DUP_HANDLE, false, e.pid as u32) }.ok()
+                    });
+                    let Some(src) = src else { continue };
+                    let mut dup = HANDLE::default();
+                    // SAFETY: süreç tutamacı yalnızca sorgu hakkıyla kopyalanır (bloklamaz), sonra kapatılır.
+                    let ok = unsafe {
+                        DuplicateHandle(
+                            src,
+                            HANDLE(e.handle as *mut core::ffi::c_void),
+                            GetCurrentProcess(),
+                            &mut dup,
+                            PROCESS_QUERY_LIMITED_INFORMATION.0,
+                            false,
+                            DUPLICATE_HANDLE_OPTIONS(0),
+                        )
+                    }
+                    .is_ok();
+                    // SAFETY: dup geçerli bir süreç tutamacı.
+                    let same = ok && !dup.is_invalid() && unsafe { GetProcessId(dup) } == target;
+                    if ok && !dup.is_invalid() {
+                        // SAFETY: kopyalanan tutamaç bize ait.
+                        let _ = unsafe { CloseHandle(dup) };
+                    }
+                    same
+                };
+                if same {
+                    match out.iter_mut().find(|(p, _)| *p as usize == e.pid) {
+                        Some(x) => x.1 |= e.access,
+                        None => out.push((e.pid as u32, e.access)),
+                    }
+                }
+            }
+            for hp in srcs.into_values().flatten() {
+                // SAFETY: OpenProcess ile açıldı.
+                let _ = unsafe { CloseHandle(hp) };
+            }
+            Some(out)
+        })();
+        // SAFETY: OpenProcess ile açıldı.
+        let _ = unsafe { CloseHandle(h) };
+        res
+    }
+
     pub fn event_time(root: &crate::events::XNode) -> f64 {
         root.child("System")
             .and_then(|s| s.child("TimeCreated"))
@@ -2425,10 +2548,11 @@ fn is_java_name(n: &str) -> bool {
     matches!(py_lower(&path_basename(n)).as_str(), "java.exe" | "javaw.exe")
 }
 
+/// Java motoru taşıyan süreçler (adından değil `JNI_CreateJavaVM` dışa aktarımından):
+/// (süreç, Java motoru DLL'i, LWJGL yerel kodu, Minecraft mı).
 #[cfg(windows)]
-fn check_java_procs(o: &mut Out) {
-    let mut sc = js_native::winutil::SigCache::new();
-    let mut n_java = 0;
+fn java_processes() -> Vec<(crate::client::ProcInfo, String, Option<String>, bool)> {
+    let mut out = Vec::new();
     let mut exp_cache: HashMap<String, (bool, bool)> = HashMap::new();
     let mut exports = |m: &str| -> (bool, bool) {
         *exp_cache.entry(py_lower(m)).or_insert_with(|| match pe_export_blob(m) {
@@ -2462,9 +2586,19 @@ fn check_java_procs(o: &mut Out) {
             }
         }
         let Some(jvm) = jvm else { continue };
+        let mc = lwjgl.is_some() || crate::client::is_minecraft_cmdline(&p.argv);
+        out.push((p, jvm, lwjgl, mc));
+    }
+    out
+}
+
+#[cfg(windows)]
+fn check_java_procs(o: &mut Out) {
+    let mut sc = js_native::winutil::SigCache::new();
+    let mut n_java = 0;
+    for (p, jvm, lwjgl, mc) in java_processes() {
         n_java += 1;
-        let mc_args = crate::client::is_minecraft_cmdline(&p.argv);
-        if lwjgl.is_none() && !mc_args {
+        if !mc {
             continue;
         }
         let renamed_exe = !is_java_name(&p.path);
@@ -2734,6 +2868,185 @@ fn guard(o: &mut Out, name: &str, f: &mut dyn FnMut(&mut Out)) {
     }
 }
 
+/// Erişim haklarının okunur özeti.
+pub fn access_txt(a: u32) -> String {
+    let mut v: Vec<&str> = Vec::new();
+    if a & 0x1F_FFFF == 0x1F_FFFF {
+        v.push("TAM ERİŞİM");
+    } else {
+        if a & 0x0020 != 0 {
+            v.push("bellek YAZMA");
+        }
+        if a & 0x0008 != 0 {
+            v.push("bellek düzenleme");
+        }
+        if a & 0x0002 != 0 {
+            v.push("iş parçacığı OLUŞTURMA (enjeksiyon)");
+        }
+        if a & 0x0010 != 0 {
+            v.push("bellek okuma");
+        }
+    }
+    format!("0x{:X} ({})", a, v.join(", "))
+}
+
+/// Harici hile / enjektör: Minecraft'ın (javaw) belleğine okuma / yazma / iş parçacığı oluşturma
+/// hakkıyla bağlanmış başka programlar. Karar yalnızca programın İÇERİĞİNDEN (KESİN / YASAKLI);
+/// programın dosyası silinmişse (çalışırken kendini silmiş) ŞÜPHELİ; imzasız ve içerikte bulgu yoksa
+/// BİLGİ. İmzalı / sistem / Minecraft'ı başlatan program için satır açılmaz (yalnızca sayılır).
+#[cfg(windows)]
+fn check_java_links(o: &mut Out) {
+    const MASK: u32 = 0x0002 | 0x0008 | 0x0010 | 0x0020;
+    let mut sc = js_native::winutil::SigCache::new();
+    let all = crate::procs::list_processes();
+    let by_pid: HashMap<u32, &crate::client::ProcInfo> = all.iter().map(|p| (p.pid, p)).collect();
+    let (mut n_mc, mut n_hold, mut n_quiet, mut n_skip) = (0, 0, 0, 0);
+    for (p, _jvm, _lw, mc) in java_processes() {
+        if !mc {
+            continue;
+        }
+        n_mc += 1;
+        let Some(holders) = win::handle_holders(p.pid, MASK) else {
+            o.notes.push(format!(
+                "Minecraft'a bağlı programlar: PID {} için sistem tutamaç tablosu okunamadı (yönetici izni gerekebilir).",
+                p.pid
+            ));
+            continue;
+        };
+        for (hpid, acc) in holders {
+            n_hold += 1;
+            let Some(hp) = by_pid.get(&hpid) else {
+                n_skip += 1;
+                continue;
+            };
+            if hp.path.is_empty() {
+                n_skip += 1;
+                continue;
+            }
+            let parent = hpid == p.ppid;
+            let exists = is_file(&hp.path);
+            let write = acc & (0x0002 | 0x0008 | 0x0020) != 0;
+            let sig = if exists {
+                sc.verify_cached(&hp.path)
+            } else {
+                Default::default()
+            };
+            // Windows klasöründeki İMZALI sistem süreçleri (csrss, svchost, Defender ...) sayılır, satır açılmaz.
+            // İmzasız bir program Windows klasörüne konmuş olsa da aşağıdaki kontrollerden geçer.
+            if exists && sig.valid && is_sys_path(&hp.path) {
+                n_skip += 1;
+                continue;
+            }
+            let mut ev = vec![
+                format!("Minecraft      : {} (PID {})", p.name, p.pid),
+                format!("Bağlanan süreç : {} (PID {})", hp.name, hpid),
+                format!("Program        : {}", hp.path),
+                format!("Erişim hakkı   : {}", access_txt(acc)),
+                format!(
+                    "Program imzası : {}",
+                    if !exists {
+                        "dosya yok".to_string()
+                    } else if sig.valid {
+                        format!("geçerli ({})", sig.signer)
+                    } else {
+                        "YOK / geçersiz".to_string()
+                    }
+                ),
+                format!(
+                    "Dosya şimdi    : {}",
+                    if exists {
+                        "DURUYOR"
+                    } else {
+                        "YOK (çalışırken silinmiş / taşınmış)"
+                    }
+                ),
+            ];
+            if parent {
+                ev.push("İlişki         : Minecraft'ı başlatan program (başlatıcı)".into());
+            }
+            if !hp.cmdline.is_empty() {
+                ev.push(format!("Komut satırı   : {}", uslice(&hp.cmdline, 300)));
+            }
+            let what = if write {
+                "belleğine yazma / kod enjekte etme"
+            } else {
+                "belleğini okuma"
+            };
+            let cc = if exists { content_check(&hp.path) } else { None };
+            let (rank, title, reason) = match cc {
+                Some((r, w, cev)) if r >= 1 => {
+                    push_content(&mut ev, &w, cev);
+                    let (t, k) = match r {
+                        3.. => ("Minecraft'a bağlı HİLE programı", "hile"),
+                        2 => ("Minecraft'a bağlı yasaklı program", "yasaklı işlev"),
+                        _ => ("Minecraft'a bağlı şüpheli program", "şüpheli"),
+                    };
+                    (
+                        r,
+                        format!("{}: {}", t, hp.name),
+                        format!(
+                            "Minecraft'ın {} hakkıyla bağlı programın İÇERİĞİ {} (harici hile / enjektör)",
+                            what, k
+                        ),
+                    )
+                }
+                _ if !exists => (
+                    1,
+                    format!("Dosyası silinmiş program Minecraft'a bağlı: {}", hp.name),
+                    format!(
+                        "Program çalışırken kendi dosyasını silmiş / taşımış (iz gizleme) ve Minecraft'ın {} hakkıyla bağlı",
+                        what
+                    ),
+                ),
+                _ if !sig.valid && !parent => (
+                    0,
+                    format!("İmzasız program Minecraft'a bağlı: {}", hp.name),
+                    format!(
+                        "İmzasız bir program Minecraft'ın {} hakkıyla bağlı; içeriğinde hile bulunmadı (tek başına kanıt değil)",
+                        what
+                    ),
+                ),
+                _ => {
+                    n_quiet += 1;
+                    continue;
+                }
+            };
+            o.add(G_LINK, rank, &title, &hp.path, hp.created.unwrap_or(0.0), &reason, ev);
+        }
+    }
+    o.stats.push(format!(
+        "Minecraft'a bağlı programlar: {} Minecraft süreci; {} bağlantı (okuma / yazma / enjeksiyon hakkı); {} imzalı program / başlatıcı; {} imzalı sistem / erişilemeyen süreç",
+        n_mc, n_hold, n_quiet, n_skip
+    ));
+}
+
+/// DLL / Yerel Modül taraması için: Minecraft'a bağlı harici programlar (yalnızca ŞÜPHELİ ve üstü;
+/// BİLGİ satırları Genel Tarama'da kalır).
+#[cfg(windows)]
+pub fn java_link_findings() -> (Vec<crate::dllscan::DllFinding>, StrList) {
+    let mut o = Out::default();
+    guard(&mut o, G_LINK, &mut check_java_links);
+    let s = o.finish("L");
+    let mut notes = s.stats.clone();
+    notes.extend(s.notes.iter().cloned());
+    let f = s
+        .hits
+        .into_iter()
+        .filter(|h| h.rank >= 1)
+        .map(|h| crate::dllscan::DllFinding {
+            name: h.title,
+            verdict: h.verdict,
+            tag: h.tag,
+            path: h.path,
+            r#where: "Minecraft'a bağlı harici süreç".to_string(),
+            reason: h.reason,
+            detail: h.detail,
+            ..Default::default()
+        })
+        .collect();
+    (f, notes)
+}
+
 /// Genel Tarama (Disk Taraması) bütünlük + derin analiz bölümü. `full`: tüm diskler taranıyor
 /// (takılı USB diskler zaten kapsanır).
 pub fn scan_integrity(progress: Option<StrProgress>, stop: Option<&StopFlag>, full: bool) -> ForensicScan {
@@ -2761,6 +3074,10 @@ pub fn scan_integrity(progress: Option<StrProgress>, stop: Option<&StopFlag>, fu
         if !stopped() {
             say("Bütünlük: adı değiştirilmiş Java süreçleri aranıyor...");
             guard(&mut o, G_PROC, &mut check_java_procs);
+        }
+        if !stopped() {
+            say("Bütünlük: Minecraft'a bağlanan harici programlar (okuma / yazma / enjeksiyon) aranıyor...");
+            guard(&mut o, G_LINK, &mut check_java_links);
         }
         if !stopped() {
             say("Bütünlük: çekirdek sürücüleri denetleniyor...");

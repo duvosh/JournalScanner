@@ -384,6 +384,7 @@ pub fn merge_mem_classes(r: &mut DllScanResult, extra: Vec<DllFinding>, notes: S
         r.findings.insert(0, f);
     }
     r.kesin = r.kesin.max(r.findings.iter().filter(|f| f.tag == 'k').count() as i32);
+    r.supheli = r.supheli.max(r.findings.iter().filter(|f| f.tag == 's').count() as i32);
     let y = r.findings.iter().any(|f| f.tag == 'y');
     r.verdict = if r.kesin != 0 {
         "KESIN HILE"
@@ -519,6 +520,13 @@ pub fn scan_dll(
         }
         let (extra, notes) = crate::memclass::analyze_class_dump(&cls_dir, stop);
         merge_mem_classes(&mut r, extra, notes);
+    }
+    if !stop.is_some_and(|s| s.is_set()) {
+        if let Some(p) = progress {
+            p("Minecraft'a bağlanan harici programlar (okuma / yazma / enjeksiyon) aranıyor...");
+        }
+        let (links, notes) = crate::forensic::java_link_findings();
+        merge_mem_classes(&mut r, links, notes);
     }
     r.duration = now_epoch() - t0;
     if !r.have_tool {

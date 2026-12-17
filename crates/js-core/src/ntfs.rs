@@ -46,6 +46,33 @@ pub struct Rec {
     pub data: Data,
     pub size: u64,
     pub attr_list: Vec<(u32, u64)>,
+    /// Adlandırılmış veri akışları (ADS): `dosya:akış`.
+    pub streams: Vec<Stream>,
+    /// $REPARSE_POINT etiketi (0 = yok). WOF sıkıştırması: 0x8000_0017.
+    pub reparse_tag: u32,
+}
+
+/// Adlandırılmış $DATA akışı.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Stream {
+    pub name: String,
+    pub data: Data,
+    pub size: u64,
+}
+
+/// Windows Overlay Filter (CompactOS / "compact /exe") yeniden ayrıştırma etiketi.
+pub const REPARSE_WOF: u32 = 0x8000_0017;
+
+fn attr_name(a: &[u8]) -> String {
+    let n = a[9] as usize;
+    let o = u16::from_le_bytes([a[10], a[11]]) as usize;
+    match a.get(o..o + n * 2) {
+        Some(b) => {
+            let w: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+            String::from_utf16_lossy(&w)
+        }
+        None => String::new(),
+    }
 }
 
 /// Kayıt sonu düzeltmesi (update sequence array).
@@ -199,6 +226,12 @@ pub fn parse_record(r: &[u8], num: u64) -> Option<Rec> {
                     rec.size = v.len() as u64;
                     rec.data = Data::Resident(v.to_vec());
                 }
+                0x80 => rec.streams.push(Stream {
+                    name: attr_name(a),
+                    data: Data::Resident(v.to_vec()),
+                    size: v.len() as u64,
+                }),
+                0xC0 if v.len() >= 4 => rec.reparse_tag = rd32(v),
                 _ => {}
             }
         } else if nonres && ty == 0x80 && name_len == 0 && a.len() >= 64 {
@@ -212,6 +245,28 @@ pub fn parse_record(r: &[u8], num: u64) -> Option<Rec> {
             } else if let Data::Runs(r0, _) = &mut rec.data {
                 r0.extend(runs);
             }
+        } else if nonres && ty == 0x80 && a.len() >= 64 {
+            let nm = attr_name(a);
+            let start_vcn = rd64(&a[16..]);
+            let ro = u16::from_le_bytes([a[32], a[33]]) as usize;
+            let runs = decode_runs(a.get(ro..).unwrap_or(&[]));
+            if start_vcn == 0 {
+                let real = rd64(&a[48..]);
+                rec.streams.push(Stream {
+                    name: nm,
+                    data: Data::Runs(runs, real),
+                    size: real,
+                });
+            } else if let Some(Stream {
+                data: Data::Runs(r0, _),
+                ..
+            }) = rec.streams.iter_mut().find(|x| x.name == nm)
+            {
+                r0.extend(runs);
+            }
+        } else if nonres && ty == 0xC0 && a.len() >= 64 {
+            // yerleşik olmayan reparse verisi nadirdir; etiket okunamaz, yalnızca varlığı işaretlenir
+            rec.reparse_tag = rec.reparse_tag.max(1);
         }
         off += len;
     }
@@ -772,6 +827,59 @@ mod tests {
         let mut bad = mk_record();
         bad[510] = 0;
         assert!(!apply_fixups(&mut bad, 512));
+    }
+
+    #[test]
+    fn named_streams_and_reparse() {
+        let mut r = vec![0u8; 1024];
+        r[0..4].copy_from_slice(b"FILE");
+        r[20..22].copy_from_slice(&56u16.to_le_bytes());
+        r[22..24].copy_from_slice(&1u16.to_le_bytes());
+        let mut o = 56;
+        // yerleşik adlandırılmış $DATA "gizli.jar" içeriği "PK\x03\x04xyz"
+        let nm: Vec<u8> = "gizli.jar".encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+        let body = b"PK\x03\x04xyz";
+        let name_off = 24usize;
+        let val_off = (name_off + nm.len()).div_ceil(8) * 8;
+        let alen = (val_off + body.len()).div_ceil(8) * 8;
+        r[o..o + 4].copy_from_slice(&0x80u32.to_le_bytes());
+        r[o + 4..o + 8].copy_from_slice(&(alen as u32).to_le_bytes());
+        r[o + 9] = 9;
+        r[o + 10..o + 12].copy_from_slice(&(name_off as u16).to_le_bytes());
+        r[o + 16..o + 20].copy_from_slice(&(body.len() as u32).to_le_bytes());
+        r[o + 20..o + 22].copy_from_slice(&(val_off as u16).to_le_bytes());
+        r[o + name_off..o + name_off + nm.len()].copy_from_slice(&nm);
+        r[o + val_off..o + val_off + body.len()].copy_from_slice(body);
+        o += alen;
+        // yerleşik olmayan adlandırılmış $DATA "b" (2 küme @ 0x2000, 7000 bayt)
+        let nb: Vec<u8> = "b".encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+        r[o..o + 4].copy_from_slice(&0x80u32.to_le_bytes());
+        r[o + 4..o + 8].copy_from_slice(&88u32.to_le_bytes());
+        r[o + 8] = 1;
+        r[o + 9] = 1;
+        r[o + 10..o + 12].copy_from_slice(&64u16.to_le_bytes());
+        r[o + 32..o + 34].copy_from_slice(&72u16.to_le_bytes());
+        r[o + 48..o + 56].copy_from_slice(&7000u64.to_le_bytes());
+        r[o + 64..o + 66].copy_from_slice(&nb);
+        r[o + 72..o + 76].copy_from_slice(&[0x21, 0x02, 0x00, 0x20]);
+        o += 88;
+        // $REPARSE_POINT (yerleşik): WOF etiketi
+        r[o..o + 4].copy_from_slice(&0xC0u32.to_le_bytes());
+        r[o + 4..o + 8].copy_from_slice(&32u32.to_le_bytes());
+        r[o + 16..o + 20].copy_from_slice(&8u32.to_le_bytes());
+        r[o + 20..o + 22].copy_from_slice(&24u16.to_le_bytes());
+        r[o + 24..o + 28].copy_from_slice(&REPARSE_WOF.to_le_bytes());
+        o += 32;
+        r[o..o + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        r[24..28].copy_from_slice(&((o + 8) as u32).to_le_bytes());
+        let rec = parse_record(&r, 5).unwrap();
+        assert_eq!(rec.data, Data::None);
+        assert_eq!(rec.streams.len(), 2);
+        assert_eq!(rec.streams[0].name, "gizli.jar");
+        assert_eq!(rec.streams[0].data, Data::Resident(body.to_vec()));
+        assert_eq!(rec.streams[1].name, "b");
+        assert_eq!(rec.streams[1].data, Data::Runs(vec![(0x2000, 2)], 7000));
+        assert_eq!(rec.reparse_tag, REPARSE_WOF);
     }
 
     #[test]
