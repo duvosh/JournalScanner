@@ -537,8 +537,9 @@ impl Vol {
         self.read_data(&r.data, 512 << 20)
     }
 
-    /// Tüm MFT'nin ad / üst dizini (yol çözümü için); `keep` seçilen kayıtları tam tutar.
-    pub fn index(&self, stop: &dyn Fn() -> bool, keep: &dyn Fn(&Rec) -> bool) -> MftIndex {
+    /// MFT dizini. Bellek için yalnızca dizinler (yol çözümü), `node` seçilen dosyalar ve `keep`
+    /// seçilen (tam tutulan) kayıtlar saklanır; geri kalan dosyalar atlanır.
+    pub fn index(&self, stop: &dyn Fn() -> bool, keep: &dyn Fn(&Rec) -> bool, node: &dyn Fn(&Rec) -> bool) -> MftIndex {
         let mut idx = MftIndex {
             letter: self.letter,
             ..Default::default()
@@ -549,7 +550,9 @@ impl Vol {
             }
             r.attr_list.clear();
             let k = keep(&r);
-            idx.add(r, k);
+            if k || r.is_dir || node(&r) {
+                idx.add(r, k);
+            }
         });
         idx
     }

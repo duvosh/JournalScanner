@@ -222,7 +222,7 @@ Hayır. Program sadece okur.
 Hayır. İnternet bağlantısı kullanmaz. Rapor yalnızca siz kaydederseniz oluşur.
 
 **Tarama ne kadar sürer?**
-Genel Tarama ve Diğer Hesaplar / VM hariç her şey genelde bir iki dakikada biter. Bu ikisi dosya sayısına bağlıdır; ekranda tahmini süre yazar.
+Genel Tarama ve Diğer Hesaplar / VM hariç her şey genelde bir iki dakikada biter. Bu ikisi dosya sayısına bağlıdır; ekranda tahmini süre yazar. Aynı dosya bir taramada birden çok yerden (Prefetch, AmCache, açılış kayıtları, çalıştırma geçmişi) bulunursa içeriği yalnızca bir kez okunur; dosya değişmişse (boyut / tarih) yeniden taranır. Bu dosyalar birkaç çekirdekte aynı anda taranır.
 
 **Program kapandı ya da dondu, ne yapmalıyım?**
 Programın yanında (ya da `%TEMP%` klasöründe) **`JournalScanner_hata_raporu.txt`** adında bir dosya oluşur. Bu dosyayı geliştiriciye gönderin. İçinde kişisel bilgi yoktur, sadece hatanın nerede olduğu yazar.

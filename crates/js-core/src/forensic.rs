@@ -161,8 +161,77 @@ impl Out {
 /// Dosyanın içeriğini tam güçle tarar: jar / zip -> Mod Taraması motoru (hafızalı), DLL / EXE ->
 /// yerel kod analizi (şifre çözme dahil). JournalScanner'ın kendi dosyaları atlanır.
 /// Dönüş: (derece, özet, kanıt satırları).
-pub fn content_check(path: &str) -> Option<(i32, String, StrList)> {
+pub type CcOut = Option<(i32, String, StrList)>;
+
+/// İçerik kontrolü hafızası: aynı dosya (yol + boyut + zaman) bir oturumda bir kez taranır;
+/// Genel Tarama, Journal, Prefetch ... aynı dosyaya tekrar tekrar bakmaz. Dosya değişirse
+/// yeniden taranır (güç kaybı yok).
+type CcMemo = HashMap<String, (u64, i64, CcOut)>;
+static CC_MEMO: std::sync::LazyLock<std::sync::Mutex<CcMemo>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+pub fn content_check(path: &str) -> CcOut {
     let sz = file_size(path)?;
+    let mt = (file_mtime(path).unwrap_or(0.0) * 1000.0) as i64;
+    let key = py_lower(path);
+    if let Ok(m) = CC_MEMO.lock() {
+        if let Some((s, t, r)) = m.get(&key) {
+            if *s == sz && *t == mt {
+                return r.clone();
+            }
+        }
+    }
+    let r = content_check_uncached(path, sz);
+    if let Ok(mut m) = CC_MEMO.lock() {
+        if m.len() > 60_000 {
+            m.clear();
+        }
+        m.insert(key, (sz, mt, r.clone()));
+    }
+    r
+}
+
+/// Çok dosyayı paralel tarar (sıra korunur). İş parçacıkları geniş yığınla açılır.
+pub fn content_check_par(paths: &[String]) -> Vec<CcOut> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let n = paths.len();
+    if n <= 1 {
+        return paths.iter().map(|p| content_check(p)).collect();
+    }
+    let workers = (cpu_count() as usize).clamp(1, 4).min(n);
+    let next = AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<CcOut>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|sc| {
+        for _ in 0..workers {
+            let _ = std::thread::Builder::new()
+                .stack_size(16 << 20)
+                .spawn_scoped(sc, || loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| content_check(&paths[i])))
+                        .unwrap_or(None);
+                    if let Ok(mut s) = slots[i].lock() {
+                        *s = r;
+                    }
+                });
+        }
+    });
+    // Bir iş parçacığı açılamadıysa kalanlar burada sırayla taranır.
+    let mut out = Vec::with_capacity(n);
+    for (i, s) in slots.into_iter().enumerate() {
+        let v = s.into_inner().unwrap_or(None);
+        out.push(if v.is_none() && i >= next.load(Ordering::Relaxed) {
+            content_check(&paths[i])
+        } else {
+            v
+        });
+    }
+    out
+}
+
+fn content_check_uncached(path: &str, sz: u64) -> CcOut {
     if !(64..=(96u64 << 20)).contains(&sz) {
         return None;
     }
@@ -1981,6 +2050,15 @@ fn check_exec_history(o: &mut Out, stop: &dyn Fn() -> bool) {
     let cutoff = now_epoch() - 30.0 * 86400.0;
     let mut gone: Vec<(f64, String)> = Vec::new();
     let mut scanned = 0;
+    // Mevcut dosyalar önce paralel taranır (sonuçlar hafızaya alınır).
+    let existing: Vec<String> = by
+        .values()
+        .filter(|(p, ..)| !is_sys_path(p) && is_file(p))
+        .map(|(p, ..)| p.clone())
+        .collect();
+    if !stop() {
+        content_check_par(&existing);
+    }
     for (p, srcs, t, extra) in by.values() {
         if stop() {
             break;

@@ -258,7 +258,9 @@ mod win {
                     || cx.usn_del.contains_key(&r.num)
                     || filetime_to_epoch(r.si.mft_modified).unwrap_or(0.0) >= recent)
         };
-        let idx = vol.index(stop, &keep);
+        // Düğüm: dizinler (yol çözümü) + kullanımdaki öncelikli dosyalar (gizlenmiş dosya kontrolü).
+        let node = |r: &crate::ntfs::Rec| r.in_use && interesting_name(&r.name);
+        let idx = vol.index(stop, &keep, &node);
         let bitmap = vol.bitmap().unwrap_or_default();
         let tmp = make_temp_dir("jsrec");
         let win = py_lower(&crate::forensic::win_dir());
@@ -375,9 +377,14 @@ mod win {
             }
             let long = format!("\\\\?\\{}", path);
             let name_trick = !gone(&long);
-            // yarış: kayıt yeniden okunur, hâlâ kullanımda mı
+            // yarış: kayıt yeniden okunur; hâlâ kullanımda, aynı ad ve AYNI dizinde mi
+            // (bu arada taşınan / yeniden adlandırılan dosya gizli sayılmaz)
             let Some(rec) = vol.read_rec(*num) else { continue };
-            if !rec.in_use || rec.name != n.name {
+            if !rec.in_use || rec.name != n.name || rec.parent != n.parent || rec.parent_seq != n.parent_seq {
+                continue;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            if !gone(&path) {
                 continue;
             }
             hidden += 1;
@@ -420,7 +427,7 @@ mod win {
         }
         o.stats.push(format!(
             "Ham NTFS: {} MFT kaydı, {} silinmiş aday ({} tanesinin başı okundu, {} program / arşiv kurtarılıp tarandı); {} dosya Windows API ile karşılaştırıldı, {} gizlenmiş",
-            idx.nodes.len(),
+            vol.rec_count(),
             idx.full.len(),
             sniffed,
             recovered,
@@ -454,6 +461,17 @@ mod win {
         let mut scanned = 0;
         let mut gone: Vec<(f64, String)> = Vec::new();
         let mut seen: BTreeSet<String> = BTreeSet::new();
+        // Mevcut program dosyaları önce paralel taranır (sonuçlar hafızaya alınır).
+        let mut pre: BTreeSet<String> = BTreeSet::new();
+        for e in &ents {
+            let lp = py_lower(&e.path);
+            if !e.path.is_empty() && !lp.starts_with(&win) && is_file(&e.path) {
+                pre.insert(e.path.clone());
+            }
+        }
+        if !stop() {
+            crate::forensic::content_check_par(&pre.into_iter().collect::<Vec<_>>());
+        }
         for e in &ents {
             if stop() {
                 break;
@@ -927,6 +945,16 @@ mod win {
         }
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut scanned = 0;
+        let pre: Vec<String> = targets
+            .iter()
+            .map(|(t, _)| t.clone())
+            .filter(|t| !t.is_empty() && !crate::forensic::is_sys_path(t) && is_file(t))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if !stop() {
+            crate::forensic::content_check_par(&pre);
+        }
         for (t, src) in targets {
             if stop() {
                 break;

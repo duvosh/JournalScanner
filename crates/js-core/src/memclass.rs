@@ -14,8 +14,37 @@
 use crate::util::*;
 use std::collections::{BTreeMap, HashSet};
 
-/// Zip dosyasının yalnızca merkezi dizinini okuyup sınıf adlarını döndürür.
-pub fn zip_class_names(path: &str, out: &mut HashSet<String>) -> bool {
+fn add_class_name(name: &str, out: &mut HashSet<String>) {
+    if let Some(c) = name.strip_suffix(".class") {
+        // META-INF/versions/N/ önekli çok sürümlü sınıflar
+        let c = match c.strip_prefix("META-INF/versions/") {
+            Some(r) => r.split_once('/').map(|x| x.1).unwrap_or(r),
+            None => c,
+        };
+        out.insert(c.to_string());
+    }
+}
+
+/// Bellekteki bir jar'ın (iç içe jar'lar dahil) sınıf adları.
+pub fn index_zip_bytes(data: &[u8], out: &mut HashSet<String>, depth: u32) {
+    let mut z = crate::zipr::ZipReader::new();
+    if !z.open(data) {
+        return;
+    }
+    for e in z.entries() {
+        add_class_name(&e.name, out);
+        if depth < 3 && py_lower(&e.name).ends_with(".jar") {
+            let mut b = Vec::new();
+            if z.read(e, &mut b, None, None, 256 << 20) {
+                index_zip_bytes(&b, out, depth + 1);
+            }
+        }
+    }
+}
+
+/// Zip dosyasının yalnızca merkezi dizinini okuyup sınıf adlarını döndürür. İç içe jar varsa
+/// (Fabric / Forge Jar-in-Jar) `nested` true olur.
+pub fn zip_class_names(path: &str, out: &mut HashSet<String>, nested: &mut bool) -> bool {
     let Some(sz) = file_size(path) else { return false };
     if sz < 22 {
         return false;
@@ -54,13 +83,9 @@ pub fn zip_class_names(path: &str, out: &mut HashSet<String>) -> bool {
             break;
         }
         let name = String::from_utf8_lossy(&cd[i + 46..i + 46 + nl]);
-        if let Some(c) = name.strip_suffix(".class") {
-            // META-INF/versions/N/ önekli çok sürümlü sınıflar
-            let c = match c.strip_prefix("META-INF/versions/") {
-                Some(r) => r.split_once('/').map(|x| x.1).unwrap_or(r),
-                None => c,
-            };
-            out.insert(c.to_string());
+        add_class_name(&name, out);
+        if name.to_ascii_lowercase().ends_with(".jar") {
+            *nested = true;
         }
         i += 46 + nl + xl + cl;
     }
@@ -135,8 +160,16 @@ pub fn disk_class_index(extra_jars: &[String]) -> (HashSet<String>, usize) {
     jars.dedup();
     let mut n = 0;
     for j in &jars {
-        if zip_class_names(j, &mut idx) {
+        let mut nested = false;
+        if zip_class_names(j, &mut idx, &mut nested) {
             n += 1;
+            // Jar-in-Jar: modun içine gömülü kütüphaneler de diskte sayılır (yanlış "dosyasız"
+            // bulgusu olmasın).
+            if nested {
+                if let Some(d) = read_file(j, 256 << 20, 0) {
+                    index_zip_bytes(&d, &mut idx, 0);
+                }
+            }
         }
     }
     (idx, n)
@@ -198,6 +231,7 @@ pub fn analyze_class_dump(dir: &str, stop: Option<&StopFlag>) -> (Vec<crate::dll
             continue;
         };
         let names = String::from_utf8_lossy(&nb).into_owned();
+        let blob = read_file(&path_join(&pd.path, "classes.bin"), -1, 0).unwrap_or_default();
         let idx = index.get_or_insert_with(|| {
             let (i, n) = disk_class_index(&running_java_jars());
             notes.push(format!(
@@ -210,12 +244,17 @@ pub fn analyze_class_dump(dir: &str, stop: Option<&StopFlag>) -> (Vec<crate::dll
         let mut groups: BTreeMap<String, Vec<(String, Bytes)>> = BTreeMap::new();
         let (mut total, mut fileless) = (0usize, 0usize);
         for l in names.lines() {
-            let Some((n, cname)) = l.split_once('\t') else { continue };
+            let mut it = l.splitn(3, '\t');
+            let (Some(off), Some(len), Some(cname)) = (it.next(), it.next(), it.next()) else {
+                continue;
+            };
             total += 1;
             if is_runtime_generated(cname) || idx.contains(cname) || idx.contains(outer_class(cname)) {
                 continue;
             }
-            let Some(b) = read_file(&path_join(&pd.path, &format!("{}.class", n)), -1, 0) else {
+            let off = off.parse::<usize>().unwrap_or(usize::MAX);
+            let len = len.parse::<usize>().unwrap_or(0);
+            let Some(b) = blob.get(off..off.saturating_add(len)).map(|x| x.to_vec()) else {
                 continue;
             };
             fileless += 1;
@@ -289,5 +328,20 @@ mod tests {
         assert_eq!(package_root("me/cheat/module/KillAura"), "me/cheat");
         assert_eq!(package_root("a/B"), "a");
         assert_eq!(package_root("Main"), "(kök paket)");
+    }
+
+    #[test]
+    fn nested_jars_indexed() {
+        let mut inner = crate::zipr::ZipWriter::new();
+        inner.add("lib/pkg/Helper.class", b"\xCA\xFE\xBA\xBE");
+        let inner = inner.finish();
+        let mut outer = crate::zipr::ZipWriter::new();
+        outer.add("mod/Main.class", b"\xCA\xFE\xBA\xBE");
+        outer.add("META-INF/jars/lib.jar", &inner);
+        outer.add("META-INF/versions/17/mod/V.class", b"x");
+        let outer = outer.finish();
+        let mut idx = HashSet::new();
+        index_zip_bytes(&outer, &mut idx, 0);
+        assert!(idx.contains("mod/Main") && idx.contains("lib/pkg/Helper") && idx.contains("mod/V"));
     }
 }

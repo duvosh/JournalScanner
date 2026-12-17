@@ -273,7 +273,8 @@ pub fn process_chunk(
 
 impl Ctx {
     /// Bellekteki üçüncü taraf sınıfları js-core'un tam jar motoru (şifre çözme dahil) için
-    /// diske yazar: <klasör>\<pid>\<n>.class + names.txt ("n<TAB>sınıf").
+    /// diske yazar: <klasör>\\<pid>\\classes.bin (art arda) + names.txt ("ofset<TAB>uzunluk<TAB>sınıf").
+    /// Binlerce küçük dosya yerine tek dosya: hızlı yazılır, hızlı okunur.
     fn dump_java_classes(&mut self, t: &Target, r: &ScanRes) {
         if self.cfg.class_dump.is_empty() || r.jbytes.is_empty() {
             return;
@@ -282,19 +283,22 @@ impl Ctx {
         if std::fs::create_dir_all(&dir).is_err() {
             return;
         }
+        let mut blob: Vec<u8> = Vec::with_capacity(r.jbytes_total);
         let mut names = String::new();
-        let mut n = 0usize;
-        for (i, (name, bytes)) in r.jbytes.iter().enumerate() {
-            if std::fs::write(format!("{}\\{}.class", dir, i), bytes).is_ok() {
-                names.push_str(&format!("{}\t{}\n", i, name));
-                n += 1;
-            }
+        for (name, bytes) in &r.jbytes {
+            names.push_str(&format!("{}\t{}\t{}\n", blob.len(), bytes.len(), name));
+            blob.extend_from_slice(bytes);
         }
-        let _ = std::fs::write(format!("{}\\names.txt", dir), names);
+        if std::fs::write(format!("{}\\classes.bin", dir), &blob).is_err()
+            || std::fs::write(format!("{}\\names.txt", dir), names).is_err()
+        {
+            return;
+        }
         self.out(
             &format!(
                 "  Bellekteki {} üçüncü taraf Java sınıfı tam analiz için ayrıldı (PID {}).",
-                n, t.pid
+                r.jbytes.len(),
+                t.pid
             ),
             COL_DEF,
         );
