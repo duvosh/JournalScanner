@@ -1,0 +1,1245 @@
+//! Bulgu doğrulama: sınıfın bytecode'u baştan sona okunup her metot için soyut yorumlama
+//! (abstract interpretation) yapılır. Bir oyuncu eylemi (elytra kalkışı, zıplama, bakış çevirme,
+//! uçma yetkisi ...) bulunduğunda bu eylemin KİM üzerinde ve HANGİ bağlamda yapıldığı çıkarılır:
+//!
+//! - Oyuncunun kendisi (MinecraftClient.player / ClientPlayerEntity türünde değer) ya da oyun
+//!   istemcisi (MinecraftClient, etkileşim yöneticisi, ağ işleyicisi) üzerinden → gerçek eylem.
+//! - Kodla `new` ile oluşturulmuş bir varlık (önizleme / kozmetik modeli, sahte oyuncu) → eylem değil.
+//! - Çizim (render) metodu içinde, çizilen modele (parametre / alan) uygulanıyor → eylem değil.
+//!
+//! Analiz edilemeyen (bozuk / korumalı) metotlar ya da yöntem tutamacıyla (method handle)
+//! kullanılan üyeler için hiçbir şey reddedilmez: doğrulama tespit gücünü düşürmez, yalnızca
+//! kanıtlanabilir yanlış eşleşmeleri ayıklar.
+
+use std::collections::{HashMap, HashSet};
+
+/// Değerin kaynağı.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Base {
+    /// Yerel oyuncu (ClientPlayerEntity türünde ya da MinecraftClient.player).
+    Local,
+    /// Oyun istemcisi ve ona bağlı nesneler (MinecraftClient, etkileşim yöneticisi, ağ işleyicisi).
+    Client,
+    /// Bu metotta `new` ile oluşturulmuş nesne (ya da yalnızca böyle atanan alan).
+    New,
+    /// Metot parametresi.
+    Param,
+    /// `this` (mixin değilse modun kendi sınıfının nesnesi).
+    This,
+    /// Statik alan / bilinmeyen.
+    Other,
+    /// Sayı / sabit.
+    Prim,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct V {
+    b: Base,
+    /// Bu sınıfın bir alanından okunduysa alan kimliği (sınıf genelinde çözülecek).
+    f: u32,
+    /// long / double (2 yuva).
+    w: bool,
+}
+const NOF: u32 = u32::MAX;
+impl V {
+    fn of(b: Base) -> V {
+        V { b, f: NOF, w: false }
+    }
+    fn prim(w: bool) -> V {
+        V {
+            b: Base::Prim,
+            f: NOF,
+            w,
+        }
+    }
+}
+
+/// Bir üyeye yapılan erişim noktası.
+#[derive(Clone, Debug)]
+pub struct Site {
+    /// Metot sırası (`Flow::methods`).
+    pub m: usize,
+    /// b'c' çağrı, b'p' alana yazma, b'g' alandan okuma.
+    pub kind: u8,
+    pub owner: String,
+    pub name: String,
+    pub desc: String,
+    pub recv: Base,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MethodInfo {
+    pub name: String,
+    pub desc: String,
+    /// Çizim bağlamı: parametrelerinde MatrixStack / DrawContext / VertexConsumer(Provider) var.
+    pub render: bool,
+    /// Bytecode sonuna kadar yorumlanabildi.
+    pub ok: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Flow {
+    pub class: String,
+    pub super_: String,
+    pub methods: Vec<MethodInfo>,
+    pub sites: Vec<Site>,
+    /// Yöntem tutamacıyla (lambda / method reference) kullanılan üyeler: (sahip, ad).
+    pub handles: HashSet<(String, String)>,
+    /// Tüm metotlar yorumlanabildi.
+    pub complete: bool,
+}
+
+const LOCAL_TYPES: &[&str] = &[
+    "net/minecraft/class_746",
+    "net/minecraft/client/network/ClientPlayerEntity",
+    "net/minecraft/client/player/LocalPlayer",
+];
+const CLIENT_TYPES: &[&str] = &[
+    "net/minecraft/class_310",
+    "net/minecraft/client/MinecraftClient",
+    "net/minecraft/client/Minecraft",
+    "net/minecraft/class_636",
+    "net/minecraft/client/network/ClientPlayerInteractionManager",
+    "net/minecraft/client/multiplayer/MultiPlayerGameMode",
+    "net/minecraft/class_634",
+    "net/minecraft/client/network/ClientPlayNetworkHandler",
+    "net/minecraft/client/multiplayer/ClientPacketListener",
+];
+const RENDER_TYPES: &[&str] = &[
+    "net/minecraft/class_4587",
+    "net/minecraft/class_332",
+    "net/minecraft/class_4597",
+    "net/minecraft/class_4588",
+    "net/minecraft/client/util/math/MatrixStack",
+    "net/minecraft/client/gui/DrawContext",
+    "net/minecraft/client/render/VertexConsumerProvider",
+    "net/minecraft/client/render/VertexConsumer",
+    "com/mojang/blaze3d/vertex/PoseStack",
+    "com/mojang/blaze3d/vertex/VertexConsumer",
+    "net/minecraft/client/gui/GuiGraphics",
+    "net/minecraft/client/renderer/MultiBufferSource",
+];
+
+/// Oyuncunun parçası olan nesneler (yetenekler, envanter): oyuncu / önizleme kaynağını taşır.
+const PLAYER_PART_TYPES: &[&str] = &[
+    "net/minecraft/class_1656",
+    "net/minecraft/entity/player/PlayerAbilities",
+    "net/minecraft/world/entity/player/Abilities",
+    "net/minecraft/class_1661",
+    "net/minecraft/entity/player/PlayerInventory",
+    "net/minecraft/world/entity/player/Inventory",
+];
+
+/// Alıcıdan türetilen değerin kaynağı: yalnızca oyuncunun parçaları (yetenekler / envanter)
+/// oyuncunun / önizlemenin kaynağını taşır; parametre kaynağı korunur (çizim bağlamı); diğer her
+/// dönüş bilinmeyendir (sarmalayıcı nesneler yanlışlıkla "önizleme" sayılmasın).
+fn derived(ob: Base, desc: &str) -> Base {
+    let part = desc
+        .strip_prefix('L')
+        .and_then(|x| x.strip_suffix(';'))
+        .is_some_and(|x| PLAYER_PART_TYPES.contains(&x));
+    match ob {
+        Base::Local | Base::New if part => ob,
+        Base::Param => Base::Param,
+        _ => Base::Other,
+    }
+}
+
+/// Tür tanımlayıcısından (`Lx/y/Z;`) bilinen kaynak.
+fn type_base(desc: &str) -> Option<Base> {
+    let t = desc.strip_prefix('L')?.strip_suffix(';')?;
+    if LOCAL_TYPES.contains(&t) {
+        Some(Base::Local)
+    } else if CLIENT_TYPES.contains(&t) {
+        Some(Base::Client)
+    } else {
+        None
+    }
+}
+
+/// Metot tanımlayıcısının parametre türleri ve dönüş türü.
+fn split_desc(desc: &str) -> (Vec<String>, String) {
+    let b = desc.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 1usize;
+    while i < b.len() && b[i] != b')' {
+        let s = i;
+        while i < b.len() && b[i] == b'[' {
+            i += 1;
+        }
+        if i < b.len() && b[i] == b'L' {
+            while i < b.len() && b[i] != b';' {
+                i += 1;
+            }
+        }
+        i += 1;
+        out.push(desc.get(s..i.min(desc.len())).unwrap_or("").to_string());
+    }
+    let ret = desc.get(i + 1..).unwrap_or("V").to_string();
+    (out, ret)
+}
+
+fn is_wide(t: &str) -> bool {
+    t == "J" || t == "D"
+}
+
+#[derive(Clone, Copy)]
+enum Cp {
+    None,
+    Utf8(u32, u32),
+    Class(u16),
+    Ref(u16, u16),
+    Nat(u16, u16),
+    Handle(u16),
+    Wide,
+    Other,
+}
+
+struct Pool<'a> {
+    d: &'a [u8],
+    e: Vec<Cp>,
+}
+impl<'a> Pool<'a> {
+    fn utf(&self, i: u16) -> String {
+        match self.e.get(i as usize) {
+            Some(Cp::Utf8(s, n)) => {
+                let raw = &self.d[*s as usize..(*s + *n) as usize];
+                String::from_utf8_lossy(raw).into_owned()
+            }
+            _ => String::new(),
+        }
+    }
+    fn class(&self, i: u16) -> String {
+        match self.e.get(i as usize) {
+            Some(Cp::Class(n)) => self.utf(*n),
+            _ => String::new(),
+        }
+    }
+    fn member(&self, i: u16) -> Option<(String, String, String)> {
+        match self.e.get(i as usize) {
+            Some(Cp::Ref(c, nt)) => match self.e.get(*nt as usize) {
+                Some(Cp::Nat(n, t)) => Some((self.class(*c), self.utf(*n), self.utf(*t))),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    fn nat_desc(&self, i: u16) -> String {
+        // invokedynamic: (bsm, nat)
+        match self.e.get(i as usize) {
+            Some(Cp::Ref(_, nt)) => match self.e.get(*nt as usize) {
+                Some(Cp::Nat(_, t)) => self.utf(*t),
+                _ => String::new(),
+            },
+            _ => String::new(),
+        }
+    }
+}
+
+struct R<'a> {
+    d: &'a [u8],
+    p: usize,
+}
+impl<'a> R<'a> {
+    fn u1(&mut self) -> Option<u8> {
+        let v = *self.d.get(self.p)?;
+        self.p += 1;
+        Some(v)
+    }
+    fn u2(&mut self) -> Option<u16> {
+        let v = self.d.get(self.p..self.p + 2)?;
+        self.p += 2;
+        Some(u16::from_be_bytes([v[0], v[1]]))
+    }
+    fn u4(&mut self) -> Option<u32> {
+        let v = self.d.get(self.p..self.p + 4)?;
+        self.p += 4;
+        Some(u32::from_be_bytes([v[0], v[1], v[2], v[3]]))
+    }
+    fn skip(&mut self, n: usize) -> Option<()> {
+        if self.p + n > self.d.len() {
+            return None;
+        }
+        self.p += n;
+        Some(())
+    }
+}
+
+struct RawMethod {
+    access: u16,
+    name: String,
+    desc: String,
+    max_locals: usize,
+    code: Option<(usize, usize)>,
+}
+
+/// Sınıfı okuyup akış analizini yapar. `want(sahip, ad)` yalnızca ilgilenilen üyelerin erişim
+/// noktalarını kaydettirir (hız). Biçim bozuksa `None`.
+pub fn analyze(data: &[u8], want: &dyn Fn(&str, &str) -> bool) -> Option<Flow> {
+    let mut r = R { d: data, p: 0 };
+    if r.u4()? != 0xCAFE_BABE {
+        return None;
+    }
+    r.skip(4)?;
+    let n = r.u2()? as usize;
+    let mut e = vec![Cp::None; n.max(1)];
+    let mut i = 1;
+    while i < n {
+        let tag = r.u1()?;
+        match tag {
+            1 => {
+                let l = r.u2()? as u32;
+                e[i] = Cp::Utf8(r.p as u32, l);
+                r.skip(l as usize)?;
+            }
+            3 | 4 => {
+                r.skip(4)?;
+                e[i] = Cp::Other;
+            }
+            5 | 6 => {
+                r.skip(8)?;
+                e[i] = Cp::Other;
+                i += 1;
+                if i < n {
+                    e[i] = Cp::Wide;
+                }
+            }
+            7 => e[i] = Cp::Class(r.u2()?),
+            8 | 16 | 19 | 20 => {
+                r.skip(2)?;
+                e[i] = Cp::Other;
+            }
+            9..=11 => {
+                let c = r.u2()?;
+                let t = r.u2()?;
+                e[i] = Cp::Ref(c, t);
+            }
+            12 => {
+                let a = r.u2()?;
+                let b = r.u2()?;
+                e[i] = Cp::Nat(a, b);
+            }
+            15 => {
+                r.skip(1)?;
+                e[i] = Cp::Handle(r.u2()?);
+            }
+            17 | 18 => {
+                let a = r.u2()?;
+                let b = r.u2()?;
+                e[i] = Cp::Ref(a, b);
+            }
+            _ => return None,
+        }
+        i += 1;
+    }
+    let pool = Pool { d: data, e };
+    let mut flow = Flow::default();
+    for x in pool.e.iter() {
+        if let Cp::Handle(rf) = x {
+            if let Some((o, nm, _)) = pool.member(*rf) {
+                flow.handles.insert((o, nm));
+            }
+        }
+    }
+    r.skip(2)?;
+    let this_i = r.u2()?;
+    let super_i = r.u2()?;
+    flow.class = pool.class(this_i);
+    flow.super_ = pool.class(super_i);
+    let ni = r.u2()? as usize;
+    r.skip(ni * 2)?;
+    // alanlar
+    let nf = r.u2()? as usize;
+    for _ in 0..nf {
+        r.skip(6)?;
+        let na = r.u2()? as usize;
+        for _ in 0..na {
+            r.skip(2)?;
+            let l = r.u4()? as usize;
+            r.skip(l)?;
+        }
+    }
+    // metotlar
+    let nm = r.u2()? as usize;
+    let mut raws: Vec<RawMethod> = Vec::with_capacity(nm);
+    for _ in 0..nm {
+        let access = r.u2()?;
+        let name = pool.utf(r.u2()?);
+        let desc = pool.utf(r.u2()?);
+        let na = r.u2()? as usize;
+        let mut code = None;
+        let mut max_locals = 0usize;
+        for _ in 0..na {
+            let an = pool.utf(r.u2()?);
+            let l = r.u4()? as usize;
+            let s = r.p;
+            if an == "Code" && l >= 8 {
+                let mut c = R { d: data, p: s };
+                c.skip(2)?;
+                max_locals = c.u2()? as usize;
+                let cl = c.u4()? as usize;
+                if c.p + cl <= data.len() {
+                    code = Some((c.p, cl));
+                }
+            }
+            r.skip(l)?;
+        }
+        raws.push(RawMethod {
+            access,
+            name,
+            desc,
+            max_locals,
+            code,
+        });
+    }
+    // Alan çözümü için iki tur: 1) bu sınıfın alanlarına yazılan değerlerin kaynağı,
+    // 2) asıl tur (alan okumaları çözülmüş kaynakla).
+    let mut fids: HashMap<String, u32> = HashMap::new();
+    let mut fbase: HashMap<u32, Base> = HashMap::new();
+    for pass in 0..2 {
+        let mut puts: HashMap<u32, Vec<Base>> = HashMap::new();
+        let mut sites: Vec<Site> = Vec::new();
+        let mut methods: Vec<MethodInfo> = Vec::new();
+        let mut complete = true;
+        for (mi, m) in raws.iter().enumerate() {
+            let (params, _) = split_desc(&m.desc);
+            let render = params.iter().any(|t| {
+                t.strip_prefix('L')
+                    .and_then(|x| x.strip_suffix(';'))
+                    .is_some_and(|x| RENDER_TYPES.contains(&x))
+            });
+            let mut info = MethodInfo {
+                name: m.name.clone(),
+                desc: m.desc.clone(),
+                render,
+                ok: true,
+            };
+            if let Some((s, l)) = m.code {
+                let st = m.access & 0x0008 != 0;
+                let ok = interp(
+                    &pool,
+                    &data[s..s + l],
+                    st,
+                    &params,
+                    m.max_locals,
+                    &flow.class,
+                    mi,
+                    want,
+                    &mut fids,
+                    &fbase,
+                    &mut puts,
+                    &mut sites,
+                );
+                info.ok = ok;
+                if !ok {
+                    complete = false;
+                }
+            }
+            methods.push(info);
+        }
+        if pass == 0 {
+            for (f, bs) in puts {
+                let b = if bs.iter().all(|b| *b == Base::New) {
+                    Base::New
+                } else if bs.iter().all(|b| *b == Base::Local) {
+                    Base::Local
+                } else if bs.iter().all(|b| matches!(b, Base::Local | Base::Client)) {
+                    Base::Client
+                } else {
+                    Base::Other
+                };
+                fbase.insert(f, b);
+            }
+        } else {
+            flow.sites = sites;
+            flow.methods = methods;
+            flow.complete = complete;
+        }
+    }
+    Some(flow)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn interp(
+    pool: &Pool,
+    code: &[u8],
+    is_static: bool,
+    params: &[String],
+    max_locals: usize,
+    this_class: &str,
+    mi: usize,
+    want: &dyn Fn(&str, &str) -> bool,
+    fids: &mut HashMap<String, u32>,
+    fbase: &HashMap<u32, Base>,
+    puts: &mut HashMap<u32, Vec<Base>>,
+    sites: &mut Vec<Site>,
+) -> bool {
+    let mut loc: Vec<V> = vec![V::of(Base::Other); max_locals.max(1) + 4];
+    let mut li = 0usize;
+    if !is_static {
+        loc[0] = V::of(Base::This);
+        li = 1;
+    }
+    for t in params {
+        if li >= loc.len() {
+            loc.resize(li + 2, V::of(Base::Other));
+        }
+        let w = is_wide(t);
+        let b = type_base(t).unwrap_or(if t.starts_with('L') || t.starts_with('[') {
+            Base::Param
+        } else {
+            Base::Prim
+        });
+        loc[li] = V { b, f: NOF, w };
+        li += if w { 2 } else { 1 };
+    }
+    let resolve = |v: V| -> Base {
+        if v.f != NOF {
+            if let Some(b) = fbase.get(&v.f) {
+                return *b;
+            }
+            return Base::Other;
+        }
+        v.b
+    };
+    let mut st: Vec<V> = Vec::with_capacity(16);
+    macro_rules! pop {
+        () => {
+            st.pop().unwrap_or(V::of(Base::Other))
+        };
+    }
+    let rd2 = |p: usize| -> u16 { u16::from_be_bytes([code[p], code[p + 1]]) };
+    let mut p = 0usize;
+    let n = code.len();
+    let mut steps = 0u32;
+    // Dallanma hedeflerindeki yığın durumu: koşulsuz geçişten (goto / return / throw / switch)
+    // sonra gelen komut, kendisine dallanan noktadaki yığınla başlar (üçlü ifadeler doğru izlenir).
+    let mut states: HashMap<usize, Vec<V>> = HashMap::new();
+    let mut dead = false;
+    let rel16 = |p: usize| -> i64 { p as i64 + i16::from_be_bytes([code[p + 1], code[p + 2]]) as i64 };
+    while p < n {
+        steps += 1;
+        if steps > 400_000 || st.len() > 4096 {
+            return false;
+        }
+        if dead {
+            st = states.get(&p).cloned().unwrap_or_default();
+            dead = false;
+        }
+        let op = code[p];
+        let need = |k: usize| p + k < n;
+        let mut len = 1usize;
+        match op {
+            0x00 => {}
+            0x01 => st.push(V::of(Base::Other)),
+            0x02..=0x08 | 0x0b..=0x0d => st.push(V::prim(false)),
+            0x09 | 0x0a | 0x0e | 0x0f => st.push(V::prim(true)),
+            0x10 => {
+                st.push(V::prim(false));
+                len = 2;
+            }
+            0x11 => {
+                st.push(V::prim(false));
+                len = 3;
+            }
+            0x12 => {
+                st.push(V::of(Base::Other));
+                len = 2;
+            }
+            0x13 => {
+                st.push(V::of(Base::Other));
+                len = 3;
+            }
+            0x14 => {
+                st.push(V::prim(true));
+                len = 3;
+            }
+            // xload idx
+            0x15..=0x19 => {
+                if !need(1) {
+                    return false;
+                }
+                let i = code[p + 1] as usize;
+                st.push(*loc.get(i).unwrap_or(&V::of(Base::Other)));
+                len = 2;
+            }
+            0x1a..=0x2d => {
+                let i = ((op - 0x1a) % 4) as usize;
+                st.push(*loc.get(i).unwrap_or(&V::of(Base::Other)));
+            }
+            // array load
+            0x2e..=0x35 => {
+                pop!();
+                pop!();
+                st.push(if op == 0x2f || op == 0x31 {
+                    V::prim(true)
+                } else if op == 0x32 {
+                    V::of(Base::Other)
+                } else {
+                    V::prim(false)
+                });
+            }
+            // xstore idx
+            0x36..=0x3a => {
+                if !need(1) {
+                    return false;
+                }
+                let i = code[p + 1] as usize;
+                let v = pop!();
+                if i >= loc.len() {
+                    loc.resize(i + 2, V::of(Base::Other));
+                }
+                loc[i] = v;
+                len = 2;
+            }
+            0x3b..=0x4e => {
+                let i = ((op - 0x3b) % 4) as usize;
+                let v = pop!();
+                if i >= loc.len() {
+                    loc.resize(i + 2, V::of(Base::Other));
+                }
+                loc[i] = v;
+            }
+            0x4f..=0x56 => {
+                pop!();
+                pop!();
+                pop!();
+            }
+            0x57 => {
+                pop!();
+            }
+            0x58 => {
+                let a = pop!();
+                if !a.w {
+                    pop!();
+                }
+            }
+            0x59 => {
+                let a = pop!();
+                st.push(a);
+                st.push(a);
+            }
+            0x5a => {
+                let a = pop!();
+                let b = pop!();
+                st.push(a);
+                st.push(b);
+                st.push(a);
+            }
+            0x5b => {
+                let a = pop!();
+                let b = pop!();
+                if b.w {
+                    st.push(a);
+                    st.push(b);
+                    st.push(a);
+                } else {
+                    let c = pop!();
+                    st.push(a);
+                    st.push(c);
+                    st.push(b);
+                    st.push(a);
+                }
+            }
+            0x5c => {
+                let a = pop!();
+                if a.w {
+                    st.push(a);
+                    st.push(a);
+                } else {
+                    let b = pop!();
+                    st.push(b);
+                    st.push(a);
+                    st.push(b);
+                    st.push(a);
+                }
+            }
+            0x5d => {
+                let a = pop!();
+                if a.w {
+                    let b = pop!();
+                    st.push(a);
+                    st.push(b);
+                    st.push(a);
+                } else {
+                    let b = pop!();
+                    let c = pop!();
+                    st.push(b);
+                    st.push(a);
+                    st.push(c);
+                    st.push(b);
+                    st.push(a);
+                }
+            }
+            0x5e => {
+                // dup2_x2: kaba yaklaşım (nadir)
+                let a = pop!();
+                let b = if a.w { a } else { pop!() };
+                let c = pop!();
+                let d = if c.w { c } else { pop!() };
+                if !a.w {
+                    st.push(b);
+                }
+                st.push(a);
+                if !c.w {
+                    st.push(d);
+                }
+                st.push(c);
+                if !a.w {
+                    st.push(b);
+                }
+                st.push(a);
+            }
+            0x5f => {
+                let a = pop!();
+                let b = pop!();
+                st.push(a);
+                st.push(b);
+            }
+            // aritmetik: ikili (kaydırmalarda sonuç türü soldaki işlenenden)
+            0x60..=0x73 | 0x78..=0x83 => {
+                let a = pop!();
+                let b = pop!();
+                st.push(V::prim(if (0x78..=0x7d).contains(&op) { b.w } else { a.w }));
+            }
+            // neg
+            0x74..=0x77 => {
+                let a = pop!();
+                st.push(V::prim(a.w));
+            }
+            0x84 => len = 3,
+            // dönüşümler
+            0x85..=0x93 => {
+                pop!();
+                st.push(V::prim(matches!(op, 0x85 | 0x87 | 0x8a | 0x8c | 0x8d | 0x8f)));
+            }
+            0x94..=0x98 => {
+                pop!();
+                pop!();
+                st.push(V::prim(false));
+            }
+            0x99..=0x9e | 0xc6 | 0xc7 => {
+                if !need(2) {
+                    return false;
+                }
+                pop!();
+                states.entry(rel16(p) as usize).or_insert_with(|| st.clone());
+                len = 3;
+            }
+            0x9f..=0xa6 => {
+                if !need(2) {
+                    return false;
+                }
+                pop!();
+                pop!();
+                states.entry(rel16(p) as usize).or_insert_with(|| st.clone());
+                len = 3;
+            }
+            0xa7 => {
+                if !need(2) {
+                    return false;
+                }
+                states.entry(rel16(p) as usize).or_insert_with(|| st.clone());
+                dead = true;
+                len = 3;
+            }
+            0xa8 => {
+                st.push(V::of(Base::Other));
+                len = 3;
+            }
+            0xa9 => len = 2,
+            0xaa | 0xab => {
+                pop!();
+                let mut q = p + 1;
+                q += (4 - (q % 4)) % 4;
+                let be = |k: usize| -> Option<i32> {
+                    code.get(k..k + 4).map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                };
+                let mut tg: Vec<i64> = Vec::new();
+                let Some(def) = be(q) else { return false };
+                tg.push(p as i64 + def as i64);
+                if op == 0xaa {
+                    let (Some(lo), Some(hi)) = (be(q + 4), be(q + 8)) else {
+                        return false;
+                    };
+                    if hi < lo || (hi as i64 - lo as i64) > 65535 {
+                        return false;
+                    }
+                    let k = (hi - lo + 1) as usize;
+                    for j in 0..k {
+                        let Some(o) = be(q + 12 + j * 4) else { return false };
+                        tg.push(p as i64 + o as i64);
+                    }
+                    q += 12 + k * 4;
+                } else {
+                    let Some(np) = be(q + 4) else { return false };
+                    if !(0..=65535).contains(&np) {
+                        return false;
+                    }
+                    for j in 0..np as usize {
+                        let Some(o) = be(q + 8 + j * 8 + 4) else { return false };
+                        tg.push(p as i64 + o as i64);
+                    }
+                    q += 8 + (np as usize) * 8;
+                }
+                for t in tg {
+                    if t >= 0 {
+                        states.entry(t as usize).or_insert_with(|| st.clone());
+                    }
+                }
+                dead = true;
+                len = q - p;
+            }
+            0xac..=0xb1 => {
+                st.clear();
+                dead = true;
+            }
+            // getstatic / putstatic / getfield / putfield
+            0xb2..=0xb5 => {
+                if !need(2) {
+                    return false;
+                }
+                let Some((o, nm, d)) = pool.member(rd2(p + 1)) else {
+                    return false;
+                };
+                let w = is_wide(&d);
+                len = 3;
+                match op {
+                    0xb2 => {
+                        let b = type_base(&d).unwrap_or(Base::Other);
+                        if want(&o, &nm) {
+                            sites.push(Site {
+                                m: mi,
+                                kind: b'g',
+                                owner: o,
+                                name: nm,
+                                desc: d,
+                                recv: Base::Other,
+                            });
+                        }
+                        st.push(V { b, f: NOF, w });
+                    }
+                    0xb3 => {
+                        pop!();
+                    }
+                    0xb4 => {
+                        let obj = pop!();
+                        let ob = resolve(obj);
+                        if want(&o, &nm) {
+                            sites.push(Site {
+                                m: mi,
+                                kind: b'g',
+                                owner: o.clone(),
+                                name: nm.clone(),
+                                desc: d.clone(),
+                                recv: ob,
+                            });
+                        }
+                        let mut v = V {
+                            b: type_base(&d).unwrap_or_else(|| derived(ob, &d)),
+                            f: NOF,
+                            w,
+                        };
+                        if o == this_class && obj.b == Base::This && type_base(&d).is_none() {
+                            let k = fids.len() as u32;
+                            v.f = *fids.entry(nm.clone()).or_insert(k);
+                        }
+                        st.push(v);
+                    }
+                    _ => {
+                        let val = pop!();
+                        let obj = pop!();
+                        let ob = resolve(obj);
+                        if o == this_class && obj.b == Base::This {
+                            let k = fids.len() as u32;
+                            let id = *fids.entry(nm.clone()).or_insert(k);
+                            puts.entry(id).or_default().push(resolve(val));
+                        }
+                        if want(&o, &nm) {
+                            sites.push(Site {
+                                m: mi,
+                                kind: b'p',
+                                owner: o,
+                                name: nm,
+                                desc: d,
+                                recv: ob,
+                            });
+                        }
+                    }
+                }
+            }
+            // invoke*
+            0xb6..=0xb9 => {
+                if !need(2) {
+                    return false;
+                }
+                let Some((o, nm, d)) = pool.member(rd2(p + 1)) else {
+                    return false;
+                };
+                len = if op == 0xb9 { 5 } else { 3 };
+                let (ps, ret) = split_desc(&d);
+                for _ in 0..ps.len() {
+                    pop!();
+                }
+                let recv = if op == 0xb8 { V::of(Base::Other) } else { pop!() };
+                let rb = resolve(recv);
+                if want(&o, &nm) {
+                    sites.push(Site {
+                        m: mi,
+                        kind: b'c',
+                        owner: o.clone(),
+                        name: nm.clone(),
+                        desc: d.clone(),
+                        recv: if op == 0xb8 { Base::Other } else { rb },
+                    });
+                }
+                if ret != "V" {
+                    // Dönen değer: türü biliniyorsa o; değilse `derived` (oyuncu.getAbilities() → oyuncu,
+                    // önizleme.getAbilities() → önizleme, başka her şey → bilinmeyen).
+                    let b = type_base(&ret).unwrap_or_else(|| if op == 0xb8 { Base::Other } else { derived(rb, &ret) });
+                    st.push(if ret.starts_with('L') || ret.starts_with('[') {
+                        V::of(b)
+                    } else {
+                        V::prim(is_wide(&ret))
+                    });
+                }
+            }
+            0xba => {
+                if !need(4) {
+                    return false;
+                }
+                let d = pool.nat_desc(rd2(p + 1));
+                let (ps, ret) = split_desc(&d);
+                for _ in 0..ps.len() {
+                    pop!();
+                }
+                if ret != "V" {
+                    st.push(V {
+                        b: Base::Other,
+                        f: NOF,
+                        w: is_wide(&ret),
+                    });
+                }
+                len = 5;
+            }
+            0xbb => {
+                st.push(V::of(Base::New));
+                len = 3;
+            }
+            0xbc => {
+                pop!();
+                st.push(V::of(Base::Other));
+                len = 2;
+            }
+            0xbd => {
+                pop!();
+                st.push(V::of(Base::Other));
+                len = 3;
+            }
+            0xbe => {
+                pop!();
+                st.push(V::prim(false));
+            }
+            0xbf => {
+                st.clear();
+                dead = true;
+            }
+            0xc0 => {
+                if !need(2) {
+                    return false;
+                }
+                let v = pop!();
+                let c = pool.class(rd2(p + 1));
+                let b = type_base(&format!("L{};", c)).unwrap_or(v.b);
+                // Önizleme nesnesi kalıba sokulsa da önizlemedir.
+                st.push(V {
+                    b: if v.b == Base::New { Base::New } else { b },
+                    f: v.f,
+                    w: false,
+                });
+                len = 3;
+            }
+            0xc1 => {
+                pop!();
+                st.push(V::prim(false));
+                len = 3;
+            }
+            0xc2 | 0xc3 => {
+                pop!();
+            }
+            0xc4 => {
+                if !need(3) {
+                    return false;
+                }
+                let o2 = code[p + 1];
+                let i = rd2(p + 2) as usize;
+                if i >= loc.len() {
+                    loc.resize(i + 2, V::of(Base::Other));
+                }
+                match o2 {
+                    0x15..=0x19 => st.push(loc[i]),
+                    0x36..=0x3a => {
+                        let v = pop!();
+                        loc[i] = v;
+                    }
+                    _ => {}
+                }
+                len = if o2 == 0x84 { 6 } else { 4 };
+            }
+            0xc5 => {
+                if !need(3) {
+                    return false;
+                }
+                let dims = code[p + 3];
+                for _ in 0..dims {
+                    pop!();
+                }
+                st.push(V::of(Base::Other));
+                len = 4;
+            }
+            0xc8 => {
+                if !need(4) {
+                    return false;
+                }
+                let o = i32::from_be_bytes([code[p + 1], code[p + 2], code[p + 3], code[p + 4]]) as i64;
+                if p as i64 + o >= 0 {
+                    states.entry((p as i64 + o) as usize).or_insert_with(|| st.clone());
+                }
+                dead = true;
+                len = 5;
+            }
+            0xc9 => {
+                st.push(V::of(Base::Other));
+                len = 5;
+            }
+            _ => return false,
+        }
+        p += len;
+    }
+    true
+}
+
+/// Erişim noktası neden gerçek bir oyuncu eylemi DEĞİL (yoksa `None`).
+/// `this_player`: sınıf oyuncu sınıfına uygulanan bir mixin (this = oyunun kendi oyuncu nesnesi).
+pub fn rejection(flow: &Flow, s: &Site, this_player: bool) -> Option<&'static str> {
+    let render = flow.methods.get(s.m).is_some_and(|m| m.render);
+    match s.recv {
+        Base::Local | Base::Client => None,
+        Base::New => Some("kodla oluşturulan (new) bir varlık / önizleme modeli üzerinde, oyuncunun kendisi değil"),
+        Base::This if this_player => None,
+        Base::This if !flow.super_.starts_with("java/") => Some(
+            "modun kendi varlık sınıfının nesnesi üzerinde (ör. sahte / önizleme oyuncusu), oyuncunun kendisi değil",
+        ),
+        Base::Param | Base::This | Base::Other if render => {
+            Some("çizim (render) kodunun içinde, ekranda çizilen modele uygulanıyor")
+        }
+        _ => None,
+    }
+}
+
+/// Erişim noktası için doğrulama açıklaması.
+pub fn confirmation(s: &Site, this_player: bool) -> Option<&'static str> {
+    match s.recv {
+        Base::Local => Some("OYUNCUNUN KENDİSİ üzerinde (MinecraftClient.player / ClientPlayerEntity)"),
+        Base::Client => Some("oyun istemcisi üzerinden (MinecraftClient / etkileşim yöneticisi / ağ işleyicisi)"),
+        Base::This if this_player => Some("oyuncu sınıfına uygulanan mixin içinde, oyuncunun kendisi üzerinde"),
+        _ => None,
+    }
+}
+
+/// Testlerde sınıf dosyası üretmek için (verify ve jar testleri).
+#[cfg(test)]
+pub(crate) mod testkit {
+    /// Test sınıfı üretici: sabit havuzunu kurar, üye / sınıf indekslerini döndürür.
+    #[derive(Default)]
+    pub(crate) struct Cb {
+        cp: Vec<Vec<u8>>,
+    }
+    impl Cb {
+        pub(crate) fn add(&mut self, b: Vec<u8>) -> u16 {
+            if let Some(i) = self.cp.iter().position(|x| *x == b) {
+                return (i + 1) as u16;
+            }
+            self.cp.push(b);
+            self.cp.len() as u16
+        }
+        pub(crate) fn utf(&mut self, s: &str) -> u16 {
+            let mut b = vec![1u8];
+            b.extend_from_slice(&(s.len() as u16).to_be_bytes());
+            b.extend_from_slice(s.as_bytes());
+            self.add(b)
+        }
+        pub(crate) fn class(&mut self, s: &str) -> u16 {
+            let u = self.utf(s);
+            let mut b = vec![7u8];
+            b.extend_from_slice(&u.to_be_bytes());
+            self.add(b)
+        }
+        pub(crate) fn mref(&mut self, tag: u8, o: &str, n: &str, d: &str) -> u16 {
+            let c = self.class(o);
+            let nu = self.utf(n);
+            let du = self.utf(d);
+            let mut nat = vec![12u8];
+            nat.extend_from_slice(&nu.to_be_bytes());
+            nat.extend_from_slice(&du.to_be_bytes());
+            let nt = self.add(nat);
+            let mut r = vec![tag];
+            r.extend_from_slice(&c.to_be_bytes());
+            r.extend_from_slice(&nt.to_be_bytes());
+            self.add(r)
+        }
+        pub(crate) fn build(mut self, name: &str, sup: &str, methods: &[(&str, &str, u16, u16, Vec<u8>)]) -> Vec<u8> {
+            let this_c = self.class(name);
+            let sup_c = self.class(sup);
+            let code_u = self.utf("Code");
+            let mn: Vec<(u16, u16)> = methods.iter().map(|m| (self.utf(m.0), self.utf(m.1))).collect();
+            let mut out = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52];
+            out.extend_from_slice(&((self.cp.len() + 1) as u16).to_be_bytes());
+            for e in &self.cp {
+                out.extend_from_slice(e);
+            }
+            out.extend_from_slice(&[0, 0x21]);
+            out.extend_from_slice(&this_c.to_be_bytes());
+            out.extend_from_slice(&sup_c.to_be_bytes());
+            out.extend_from_slice(&[0, 0, 0, 0]);
+            out.extend_from_slice(&(methods.len() as u16).to_be_bytes());
+            for (i, (_, _, acc, ml, code)) in methods.iter().enumerate() {
+                out.extend_from_slice(&acc.to_be_bytes());
+                out.extend_from_slice(&mn[i].0.to_be_bytes());
+                out.extend_from_slice(&mn[i].1.to_be_bytes());
+                out.extend_from_slice(&1u16.to_be_bytes());
+                out.extend_from_slice(&code_u.to_be_bytes());
+                out.extend_from_slice(&((12 + code.len()) as u32).to_be_bytes());
+                out.extend_from_slice(&16u16.to_be_bytes());
+                out.extend_from_slice(&ml.to_be_bytes());
+                out.extend_from_slice(&(code.len() as u32).to_be_bytes());
+                out.extend_from_slice(code);
+                out.extend_from_slice(&[0, 0, 0, 0]);
+            }
+            out.extend_from_slice(&[0, 0]);
+            out
+        }
+    }
+
+    pub(crate) fn op(o: u8, i: u16) -> Vec<u8> {
+        let mut v = vec![o];
+        v.extend_from_slice(&i.to_be_bytes());
+        v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use super::testkit::{op, Cb};
+
+    #[test]
+    fn alici_kaynagi_ve_baglam() {
+        let mut cb = Cb::default();
+        let gi = cb.mref(
+            10,
+            "net/minecraft/class_310",
+            "method_1551",
+            "()Lnet/minecraft/class_310;",
+        );
+        let pl = cb.mref(9, "net/minecraft/class_310", "field_1724", "Lnet/minecraft/class_746;");
+        let sf = cb.mref(10, "net/minecraft/class_1657", "method_23669", "()V");
+        let c745 = cb.class("net/minecraft/class_745");
+        let ini = cb.mref(10, "net/minecraft/class_745", "<init>", "()V");
+        let fd = cb.mref(9, "a/B", "dummy", "Lnet/minecraft/class_1657;");
+        // m1: MinecraftClient.getInstance().player.startFallFlying() → oyuncunun kendisi
+        let m1 = [op(0xb8, gi), op(0xb4, pl), op(0xb6, sf), vec![0xb1]].concat();
+        // m2: render(MatrixStack, PlayerEntity p) { p.startFallFlying(); } → çizim bağlamı
+        let m2 = [vec![0x2c], op(0xb6, sf), vec![0xb1]].concat();
+        // m3: PlayerEntity d = new OtherClientPlayerEntity(); d.startFallFlying(); → önizleme
+        let m3 = [
+            op(0xbb, c745),
+            vec![0x59],
+            op(0xb7, ini),
+            vec![0x4c, 0x2b],
+            op(0xb6, sf),
+            vec![0xb1],
+        ]
+        .concat();
+        // m4: this.dummy = new ...; m5: this.dummy.startFallFlying() → alan yalnızca new ile atanmış
+        let m4 = [
+            vec![0x2a],
+            op(0xbb, c745),
+            vec![0x59],
+            op(0xb7, ini),
+            op(0xb5, fd),
+            vec![0xb1],
+        ]
+        .concat();
+        let m5 = [vec![0x2a], op(0xb4, fd), op(0xb6, sf), vec![0xb1]].concat();
+        // m6: üçlü ifade: (z ? player : player).startFallFlying() — dallanma sonrası yığın doğru
+        //   iload_1; ifeq +11; getstatic-less: invokestatic gi; getfield pl; goto +8; invokestatic gi; getfield pl; invokevirtual sf
+        let mut m6 = vec![0x1b, 0x99, 0x00, 0x0c];
+        m6.extend(op(0xb8, gi));
+        m6.extend(op(0xb4, pl));
+        m6.extend([0xa7, 0x00, 0x09]);
+        m6.extend(op(0xb8, gi));
+        m6.extend(op(0xb4, pl));
+        m6.extend(op(0xb6, sf));
+        m6.push(0xb1);
+        let data = cb.build(
+            "a/B",
+            "java/lang/Object",
+            &[
+                ("m1", "()V", 1, 2, m1),
+                (
+                    "m2",
+                    "(Lnet/minecraft/class_4587;Lnet/minecraft/class_1657;)V",
+                    1,
+                    3,
+                    m2,
+                ),
+                ("m3", "()V", 1, 2, m3),
+                ("m4", "()V", 1, 2, m4),
+                ("m5", "()V", 1, 2, m5),
+                ("m6", "(Z)V", 1, 2, m6),
+            ],
+        );
+        let want = |o: &str, n: &str| o == "net/minecraft/class_1657" && n == "method_23669";
+        let fl = analyze(&data, &want).unwrap();
+        assert!(fl.complete, "{:?}", fl.methods);
+        let by = |m: &str| fl.sites.iter().find(|s| fl.methods[s.m].name == m).unwrap().clone();
+        let s1 = by("m1");
+        assert_eq!(s1.recv, Base::Local);
+        assert!(rejection(&fl, &s1, false).is_none());
+        assert!(confirmation(&s1, false).unwrap().contains("OYUNCUNUN"));
+        let s2 = by("m2");
+        assert!(rejection(&fl, &s2, false).unwrap().contains("çizim"));
+        let s3 = by("m3");
+        assert!(rejection(&fl, &s3, false).unwrap().contains("new"));
+        let s5 = by("m5");
+        assert_eq!(s5.recv, Base::New);
+        let s6 = by("m6");
+        assert_eq!(s6.recv, Base::Local);
+        // mixin içinde this = oyuncu
+        let mut cb2 = Cb::default();
+        let sf2 = cb2.mref(10, "net/minecraft/class_1657", "method_23669", "()V");
+        let mx = [vec![0x2a], op(0xb6, sf2), vec![0xb1]].concat();
+        let d2 = cb2.build("a/Mx", "java/lang/Object", &[("h", "()V", 1, 1, mx)]);
+        let f2 = analyze(&d2, &want).unwrap();
+        assert!(rejection(&f2, &f2.sites[0], true).is_none());
+        // modun kendi varlık sınıfı (sahte oyuncu) → this oyuncu değil
+        let mut cb3 = Cb::default();
+        let sf3 = cb3.mref(10, "net/minecraft/class_1657", "method_23669", "()V");
+        let mx3 = [vec![0x2a], op(0xb6, sf3), vec![0xb1]].concat();
+        let d3 = cb3.build("a/Fake", "net/minecraft/class_745", &[("h", "()V", 1, 1, mx3)]);
+        let f3 = analyze(&d3, &want).unwrap();
+        assert!(rejection(&f3, &f3.sites[0], false).is_some());
+        // bozuk bayt: analiz yok (hiçbir şey reddedilmez)
+        assert!(analyze(b"\xCA\xFE\xBA\xBE", &want).is_none());
+    }
+
+    #[test]
+    fn tanimlayici() {
+        let (p, r) = split_desc("(JLa/B;[I[[Lc/D;Z)Lnet/minecraft/class_746;");
+        assert_eq!(p, vec!["J", "La/B;", "[I", "[[Lc/D;", "Z"]);
+        assert_eq!(type_base(&r), Some(Base::Local));
+        assert_eq!(type_base("Lnet/minecraft/class_310;"), Some(Base::Client));
+    }
+}

@@ -653,6 +653,8 @@ struct Hook {
     name: String,
     ann: String,
     mmethod: String,
+    /// @Accessor / @Invoker: bildirildiği sınıf (kullanılıp kullanılmadığını doğrulamak için).
+    decl: String,
 }
 type Access = Hook;
 
@@ -690,6 +692,10 @@ struct ClassEv {
     access_flags: i32,
     interfaces: StrList,
     wconst: BTreeMap<WKey, BTreeSet<OptInt>>,
+    /// Doğrulama: sınıfın tamamı okunup gerçek oyuncu eylemi OLMADIĞI görülen eşleşmeler.
+    vnotes: StrList,
+    /// Doğrulama: gerçek oyuncu eylemi olduğu görülen erişimler (üye adı, açıklama).
+    vconf: Vec<(String, String)>,
 }
 impl ClassEv {
     fn new() -> ClassEv {
@@ -719,6 +725,186 @@ impl ClassEv {
             access_flags: 0,
             interfaces: Vec::new(),
             wconst: BTreeMap::new(),
+            vnotes: Vec::new(),
+            vconf: Vec::new(),
+        }
+    }
+}
+
+/// Alıcısı önemli oyuncu eylemleri: aynı çağrı oyuncunun kendisinde hile, bir önizleme
+/// modelinde / çizim kodunda zararsızdır. Bu üyeler sınıf bytecode'u okunarak doğrulanır.
+const ACTION_CONCEPTS: &[&str] = &[
+    "M_START_FALL_FLYING",
+    "M_SWING_HAND",
+    "M_JUMP",
+    "M_SET_PITCH",
+    "M_SET_YAW",
+    "M_CHANGE_LOOK",
+    "F_ABILITY_FLY",
+    "F_STEP_HEIGHT",
+    "F_JUMP_COOLDOWN",
+    "M_SET_HEALTH",
+];
+
+fn action_names() -> &'static HashSet<&'static str> {
+    static S: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    S.get_or_init(|| {
+        let mut s: HashSet<&'static str> = HashSet::new();
+        for m in MC_MEMBERS.iter() {
+            if ACTION_CONCEPTS.contains(&m.key) {
+                s.extend(m.inter.iter().copied());
+                s.extend(m.names.iter().copied());
+            }
+        }
+        s.extend(nm().rot.iter().copied());
+        s
+    })
+}
+
+/// Oyuncu nesnesine uygulanabilen mixin hedefleri (this = oyunun kendi varlığı, ör. oyuncu).
+fn entity_classes() -> &'static HashSet<&'static str> {
+    static S: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    S.get_or_init(|| {
+        let keys = [
+            "C_ENTITY",
+            "C_LIVING",
+            "C_PLAYER",
+            "C_ABSTRACT_CLIENT_PLAYER",
+            "C_CLIENT_PLAYER",
+            "C_CLIENT_PLAYER_BASES",
+            "C_ABILITIES",
+        ];
+        let mut s: HashSet<&'static str> = HashSet::new();
+        for (k, v) in MC_CLASSES.iter() {
+            if keys.contains(k) {
+                s.extend(v.iter().copied());
+            }
+        }
+        s
+    })
+}
+
+type MKey = (String, String, String);
+
+/// Bulgu doğrulama (sınıfın tamamı): oyuncu eylemi üyelerine yapılan her erişimin alıcısı ve
+/// bağlamı bytecode akış analiziyle çıkarılır. Bir üyenin sınıftaki TÜM erişimleri önizleme
+/// modeline / çizim koduna / sahte varlığa uygulanıyorsa o üye kanıt olmaktan çıkarılır.
+/// Analiz tamamlanamazsa ya da üye yöntem tutamacıyla da kullanılıyorsa hiçbir şey çıkarılmaz.
+fn apply_verification(ev: &mut ClassEv, data: &[u8]) {
+    let names = action_names();
+    if !ev.calls.iter().any(|c| names.contains(c.name.as_str())) {
+        return;
+    }
+    let Some(fl) = crate::verify::analyze(data, &|_, n| names.contains(n)) else {
+        return;
+    };
+    if !fl.complete {
+        return;
+    }
+    let this_player = ev.is_mixin && ev.targets.iter().any(|t| entity_classes().contains(t.as_str()));
+    let cls = short_cls(&ev.name);
+    let mut agg: BTreeMap<MKey, (u32, u32, &'static str, String)> = BTreeMap::new();
+    let mut per_m: HashMap<(usize, MKey), (u32, u32)> = HashMap::new();
+    for st in &fl.sites {
+        if st.kind == b'g' {
+            continue;
+        }
+        let k: MKey = (st.owner.clone(), st.name.clone(), st.desc.clone());
+        let mname = fl.methods.get(st.m).map(|m| m.name.clone()).unwrap_or_default();
+        let rej = crate::verify::rejection(&fl, st, this_player);
+        let a = agg.entry(k.clone()).or_insert((0, 0, "", String::new()));
+        a.0 += 1;
+        let pm = per_m.entry((st.m, k)).or_insert((0, 0));
+        pm.0 += 1;
+        if let Some(r) = rej {
+            a.1 += 1;
+            a.2 = r;
+            a.3 = mname;
+            pm.1 += 1;
+        } else if let Some(c) = crate::verify::confirmation(st, this_player) {
+            let t = format!("{}: {}.{}", c, cls, mname);
+            if !ev.vconf.iter().any(|x| x.0 == st.name && x.1 == t) && ev.vconf.len() < 24 {
+                ev.vconf.push((st.name.clone(), t));
+            }
+        }
+    }
+    let rejected: HashSet<MKey> = agg
+        .iter()
+        .filter(|(k, a)| a.0 > 0 && a.1 == a.0 && !fl.handles.contains(&(k.0.clone(), k.1.clone())))
+        .map(|(k, _)| k.clone())
+        .collect();
+    if rejected.is_empty() {
+        return;
+    }
+    for k in &rejected {
+        let a = &agg[k];
+        ev.vnotes.push(format!(
+            "{}.{}: {} {} — bulgu sayılmadı",
+            cls,
+            a.3,
+            readable_tok(&k.1),
+            a.2
+        ));
+    }
+    let is_field = |d: &str| !d.starts_with('(');
+    ev.calls
+        .retain(|c| is_field(&c.desc) || !rejected.contains(&(c.owner.clone(), c.name.clone(), c.desc.clone())));
+    let rej_fields: HashSet<(String, String)> = rejected
+        .iter()
+        .filter(|k| is_field(&k.2))
+        .map(|k| (k.0.clone(), k.1.clone()))
+        .collect();
+    ev.writes
+        .retain(|w| !rej_fields.contains(&(w.owner.clone().unwrap_or_default(), w.name.clone())));
+    ev.wconst
+        .retain(|k, _| !rej_fields.contains(&(k.0.clone().unwrap_or_default(), k.1.clone())));
+    let mut bodies: Vec<Arc<MethodBody>> = Vec::with_capacity(ev.bodies.len());
+    for b in &ev.bodies {
+        let Some(mi) = fl.methods.iter().position(|m| m.name == b.name && m.desc == b.desc) else {
+            bodies.push(b.clone());
+            continue;
+        };
+        let gone = |m: &Member| -> bool {
+            let k: MKey = (m.owner.clone(), m.name.clone(), m.desc.clone());
+            rejected.contains(&k) || per_m.get(&(mi, k)).is_some_and(|x| x.0 > 0 && x.0 == x.1)
+        };
+        if !b.invokes.iter().any(gone) && !b.puts.iter().any(gone) {
+            bodies.push(b.clone());
+            continue;
+        }
+        let mut nb = (**b).clone();
+        nb.invokes.retain(|m| !gone(m));
+        nb.inv_c.retain(|m| !gone(&m.0));
+        nb.puts.retain(|m| !gone(m));
+        nb.put_c.retain(|m| !gone(&m.0));
+        bodies.push(Arc::new(nb));
+    }
+    ev.bodies = bodies;
+}
+
+/// Doğrulanan bulgu satırlarına, sınıfın okunmasıyla çıkan doğrulama açıklamasını ekler.
+fn add_verify_rows(found: &mut [Finding], evs: &[&ClassEv]) {
+    let by: HashMap<&str, &ClassEv> = evs.iter().map(|e| (e.name.as_str(), *e)).collect();
+    for f in found.iter_mut() {
+        for u in f.units.iter_mut() {
+            for g in u.groups.iter_mut() {
+                let mut add: Vec<Row> = Vec::new();
+                for r in g.iter() {
+                    if r.kind != "call" && r.kind != "write" {
+                        continue;
+                    }
+                    let Some(e) = by.get(r.cls.as_str()) else { continue };
+                    for (name, txt) in &e.vconf {
+                        if r.detail.contains(name.as_str())
+                            && !add.iter().any(|x| x.detail.ends_with(txt.as_str()))
+                            && add.len() < 2
+                        {
+                            add.push(rw("hint", &r.cls, &format!("doğrulama: {}", txt)));
+                        }
+                    }
+                }
+                g.extend(add);
+            }
         }
     }
 }
@@ -1092,6 +1278,7 @@ fn build_class_ev(entry: &str, data: &[u8], refmap: &Refmap) -> Result<EvP, Clas
                     name: on.1.clone(),
                     ann: format!("@{}", short_t),
                     mmethod: mname.clone(),
+                    decl: ev.name.clone(),
                 });
                 if short_t == "Accessor" && ma.mdesc.ends_with(")V") && !ma.mdesc.starts_with("()") {
                     ev.writes.push(WriteRec {
@@ -1112,6 +1299,7 @@ fn build_class_ev(entry: &str, data: &[u8], refmap: &Refmap) -> Result<EvP, Clas
                 name: mname.clone(),
                 ann: "@Overwrite".to_string(),
                 mmethod: mname.clone(),
+                decl: String::new(),
             });
             continue;
         }
@@ -1131,6 +1319,7 @@ fn build_class_ev(entry: &str, data: &[u8], refmap: &Refmap) -> Result<EvP, Clas
                     name: n,
                     ann: format!("@{}", short_t),
                     mmethod: mname.clone(),
+                    decl: String::new(),
                 });
             }
         }
@@ -1156,6 +1345,7 @@ fn build_class_ev(entry: &str, data: &[u8], refmap: &Refmap) -> Result<EvP, Clas
                             name: n,
                             ann: format!("@{} @At", short_t),
                             mmethod: mname.clone(),
+                            decl: String::new(),
                         });
                     }
                 }
@@ -1170,26 +1360,49 @@ fn build_class_ev(entry: &str, data: &[u8], refmap: &Refmap) -> Result<EvP, Clas
                     name: n,
                     ann: format!("@{}", short_t),
                     mmethod: mname.clone(),
+                    decl: String::new(),
                 });
             }
         }
         ev.mixin_methods.push(format!("@{} {}", short_t, mname));
     }
+    apply_verification(&mut ev, data);
     Ok(Arc::new(ev))
 }
 
 struct Ctx {
     mixin_targets: HashMap<String, BTreeSet<String>>,
+    /// Moddaki herhangi bir sınıfın çağırdığı / eriştiği üyeler: (sahip, ad).
+    called: HashSet<(String, String)>,
+    /// Bazı sınıflar ayrıştırılamadı ya da yansıma (reflection) ile çalışıyor: çağrı grafiği eksik
+    /// olabilir, "kullanılmıyor" kararı verilmez.
+    opaque: bool,
 }
 impl Ctx {
     fn new(evs: &[&ClassEv]) -> Ctx {
         let mut mixin_targets = HashMap::new();
+        let mut called: HashSet<(String, String)> = HashSet::new();
+        let mut opaque = false;
         for e in evs {
             if e.is_mixin {
                 mixin_targets.insert(e.name.clone(), e.targets.clone());
             }
+            for c in &e.calls {
+                called.insert((c.owner.clone(), c.name.clone()));
+            }
+            if !e.parse_ok || e.reflective || e.indy_custom > 0 {
+                opaque = true;
+            }
         }
-        Ctx { mixin_targets }
+        Ctx {
+            mixin_targets,
+            called,
+            opaque,
+        }
+    }
+    /// @Accessor / @Invoker bildirimi moddan gerçekten çağrılıyor mu (bildirmek tek başına kullanmak değil).
+    fn access_used(&self, a: &Hook) -> bool {
+        self.opaque || a.decl.is_empty() || self.called.contains(&(a.decl.clone(), a.mmethod.clone()))
     }
     fn eff_intersects(&self, owner: Option<&str>, ev: &ClassEv, set: &HashSet<&str>) -> bool {
         match owner {
@@ -1362,7 +1575,8 @@ fn member_hit(ev: &ClassEv, concept: &str, kinds: &[&str], ctx: &Ctx) -> Option<
         }
     }
     if kinds_has(kinds, "access") {
-        if let Some(a) = pick(&ev.accesses, hk, &ok, inter) {
+        let used: Vec<Hook> = ev.accesses.iter().filter(|a| ctx.access_used(a)).cloned().collect();
+        if let Some(a) = pick(&used, hk, &ok, inter) {
             return hit(
                 "access",
                 format!(
@@ -4194,6 +4408,7 @@ fn run_signatures<'a>(
             put(&mut hits, &mut found, &mut fidx);
         }
     }
+    add_verify_rows(&mut found, evs);
     let mut removed: HashSet<&str> = HashSet::new();
     for sig in SIGNATURES.iter() {
         if !fidx.contains_key(sig.key) {
@@ -5536,6 +5751,16 @@ fn scan_jar_bytes_raw(
             &client_mixins(&files, &meta),
             has_via,
         );
+        let vn: StrList = mod_evs.iter().flat_map(|e| e.vnotes.iter().cloned()).collect();
+        if !vn.is_empty() {
+            res.notes.push(format!(
+                "Doğrulama: {} eşleşmede sınıfın tamamı okundu; oyuncunun kendisine uygulanmadığı görüldü ve bulgu sayılmadı:",
+                vn.len()
+            ));
+            for x in vn.iter().take(8) {
+                res.notes.push(format!("  - {}", x));
+            }
+        }
     }
     if !is_server_plugin {
         if is_vanilla {
@@ -5905,6 +6130,71 @@ pub fn scan_files_cb(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn elytra_jar(local: bool) -> Vec<u8> {
+        use crate::verify::testkit::{op, Cb};
+        let mut cb = Cb::default();
+        let sf = cb.mref(10, "net/minecraft/class_1657", "method_23669", "()V");
+        let code = if local {
+            let gi = cb.mref(
+                10,
+                "net/minecraft/class_310",
+                "method_1551",
+                "()Lnet/minecraft/class_310;",
+            );
+            let pl = cb.mref(9, "net/minecraft/class_310", "field_1724", "Lnet/minecraft/class_746;");
+            [op(0xb8, gi), op(0xb4, pl), op(0xb6, sf), vec![0xb1]].concat()
+        } else {
+            let c745 = cb.class("net/minecraft/class_745");
+            let ini = cb.mref(10, "net/minecraft/class_745", "<init>", "()V");
+            [
+                op(0xbb, c745),
+                vec![0x59],
+                op(0xb7, ini),
+                vec![0x4c, 0x2b],
+                op(0xb6, sf),
+                vec![0xb1],
+            ]
+            .concat()
+        };
+        let cls = cb.build(
+            "com/boxtest/dev/DevShots",
+            "java/lang/Object",
+            &[("shot", "()V", 1, 2, code)],
+        );
+        let mut z = ZipWriter::new();
+        z.add(
+            "fabric.mod.json",
+            br#"{"schemaVersion":1,"id":"boxtest","version":"1.0","name":"Box Test","environment":"client"}"#,
+        );
+        z.add("com/boxtest/dev/DevShots.class", &cls);
+        z.finish()
+    }
+
+    #[test]
+    fn dogrulama_onizleme_modeli_bulgu_degil() {
+        // Önizleme modeli (new OtherClientPlayerEntity) üzerinde startFallFlying: bulgu yok, not var.
+        let r = scan_jar_bytes("box.jar", &elytra_jar(false), 0, "box.jar", false, None);
+        assert!(
+            !r.findings.iter().any(|f| f.key == "elytra_takeoff"),
+            "{:?}",
+            r.findings
+        );
+        assert!(r.notes.iter().any(|n| n.starts_with("Doğrulama")), "{:?}", r.notes);
+        // Oyuncunun kendisi (MinecraftClient.player) üzerinde: bulgu kalır + doğrulama satırı.
+        let r2 = scan_jar_bytes("box.jar", &elytra_jar(true), 0, "box.jar", false, None);
+        let f = r2
+            .findings
+            .iter()
+            .find(|f| f.key == "elytra_takeoff")
+            .expect("bulgu kalmalı");
+        let rows: Vec<&Row> = f.units.iter().flat_map(|u| u.groups.iter().flatten()).collect();
+        assert!(
+            rows.iter().any(|x| x.detail.contains("OYUNCUNUN KENDİSİ")),
+            "{:?}",
+            rows
+        );
+    }
 
     #[test]
     fn rank_and_verdict() {

@@ -35,5 +35,6 @@ pub mod rx;
 pub mod selfid;
 pub mod trusted;
 pub mod util;
+pub mod verify;
 pub mod webcache;
 pub mod zipr;

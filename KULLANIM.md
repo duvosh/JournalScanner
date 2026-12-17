@@ -102,6 +102,12 @@ Bilinen bir client kılığa girmemiş ve gizlenmemişse etiket eklenmez; bulgu 
 
 **Kesinlik kuralı:** Program, bir dosya hakkında emin olmadan "Kesin hile" demez. Menzil, geri tepme, otomatik vuruş gibi hile davranışları meşru modlarda da görülebilir (ölçek, savaş, görüntü modları). Bu yüzden böyle bir davranış tek başına bulunursa sonuç **Şüpheli** olur; "Kesin hile" için aynı dosyada ikinci, bağımsız bir kanıt gerekir.
 
+**Doğrulama (sınıfın tamamı okunur):** Oyuncu eylemi sayılan bir kod bulunduğunda (elytra kalkışı, zıplama, bakış çevirme, uçma yetkisi, adım yüksekliği gibi) program yalnızca o çağrıya bakmaz. Bulgunun geçtiği sınıfın bytecode'u baştan sona okunur ve çağrının **kim üzerinde** ve **hangi bağlamda** yapıldığı çıkarılır:
+- Oyuncunun kendisi (`MinecraftClient.player`) ya da oyuncu sınıfına uygulanan mixin üzerindeyse eylem gerçektir; bulgunun altında `doğrulama: OYUNCUNUN KENDİSİ üzerinde ...` satırı yazar.
+- Kodla oluşturulmuş bir önizleme / kozmetik modeli (`new ...`), modun kendi sahte varlık sınıfı ya da çizim (render) kodunda ekranda çizilen model üzerindeyse eylem değildir; bulgu sayılmaz ve dosyanın notlarında `Doğrulama: ...` satırı nedenini yazar.
+- Sınıf ayrıştırılamıyorsa ya da üye başka yoldan (yöntem tutamacı / yansıma) da kullanılıyorsa hiçbir eşleşme düşürülmez; tarama gücü azalmaz.
+- Mixin ile bildirilen ama moddan hiç çağrılmayan erişimciler (@Accessor / @Invoker) tek başına kanıt sayılmaz.
+
 **Açıklamaları okumak:** Her dosyanın en üstünde **Özet** satırı kararı tek cümlede anlatır. Her bulgunun altında önce **Kısaca** (herkesin anlayacağı açıklama), sonra **Ne yapıyor** (teknik ayrıntı) ve kodun neresinde bulunduğu yazar.
 
 ---
