@@ -642,122 +642,13 @@ impl App {
     }
 
     fn about_window(&mut self, ctx: &egui::Context) {
-        const KISILER: [(&str, &str, &str); 2] = [
-            ("Jestron", "Ana geliştirici, fikir", "https://github.com/jesthub25"),
-            ("duvo", "Rust portu", "https://github.com/duvofan"),
-        ];
-        const KAYNAK: &str = "https://github.com/duvofan/JournalScanner";
-        let mut kapat = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        egui::Window::new("Bilgi")
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .frame(widgets::dialog_frame())
-            .show(ctx, |ui| {
-                ui.set_width(400.0);
-                ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
-                ui.horizontal(|ui| {
-                    if let Some(t) = &self.icon_big {
-                        ui.add(egui::Image::new(egui::load::SizedTexture::new(t.id(), [48.0, 48.0])));
-                    }
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.label(RichText::new("JournalScanner").size(20.0).strong().color(theme::TEXT));
-                        ui.label(
-                            RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
-                                .monospace()
-                                .size(12.5)
-                                .color(theme::FAINT),
-                        );
-                    });
-                });
-                ui.add_space(8.0);
-                widgets::card(12).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    egui::Grid::new("bilgi_izgara")
-                        .num_columns(2)
-                        .spacing([18.0, 7.0])
-                        .show(ui, |ui| {
-                            let anahtar = |ui: &mut egui::Ui, t: &str| {
-                                ui.label(RichText::new(t).size(12.5).color(theme::FAINT));
-                            };
-                            let deger = |ui: &mut egui::Ui, t: &str| {
-                                ui.label(RichText::new(t).monospace().size(12.5).color(theme::TEXT));
-                            };
-                            anahtar(ui, "Sürüm");
-                            deger(ui, env!("CARGO_PKG_VERSION"));
-                            ui.end_row();
-                            anahtar(ui, "Derleme");
-                            deger(ui, env!("JS_DERLEME"));
-                            ui.end_row();
-                            anahtar(ui, "Arayüz");
-                            deger(ui, "egui (OpenGL)");
-                            ui.end_row();
-                            anahtar(ui, "Lisans");
-                            deger(ui, "MIT");
-                            ui.end_row();
-                            anahtar(ui, "Kaynak kod");
-                            if ui
-                                .link(
-                                    RichText::new("github.com/duvofan/JournalScanner")
-                                        .monospace()
-                                        .size(12.5),
-                                )
-                                .on_hover_text(KAYNAK)
-                                .clicked()
-                            {
-                                ctx.open_url(egui::OpenUrl::new_tab(KAYNAK));
-                            }
-                            ui.end_row();
-                        });
-                });
-                ui.add_space(8.0);
-                widgets::section_label(ui, "EMEĞİ GEÇENLER");
-                for (ad, rol, url) in KISILER {
-                    ui.horizontal(|ui| {
-                        let (r, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
-                        ui.painter().circle_filled(r.center(), 16.0, theme::SURFACE2);
-                        ui.painter().text(
-                            r.center(),
-                            egui::Align2::CENTER_CENTER,
-                            ad.chars().next().unwrap_or('?'),
-                            FontId::proportional(14.0),
-                            theme::SUB,
-                        );
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            ui.label(RichText::new(ad).strong().color(theme::TEXT));
-                            ui.label(RichText::new(rol).size(12.0).color(theme::SUB));
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let tikla = match &self.gh_tex {
-                                Some(t) => ui
-                                    .add(
-                                        egui::ImageButton::new(egui::load::SizedTexture::new(t.id(), [20.0, 20.0]))
-                                            .frame(false),
-                                    )
-                                    .on_hover_text(url)
-                                    .clicked(),
-                                None => ui.link(url).clicked(),
-                            };
-                            if tikla {
-                                ctx.open_url(egui::OpenUrl::new_tab(url));
-                            }
-                        });
-                    });
-                }
-                ui.add_space(8.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), 30.0),
-                    Layout::right_to_left(Align::Center),
-                    |ui| {
-                        if widgets::ghost_button(ui, "Kapat").clicked() {
-                            kapat = true;
-                        }
-                    },
-                );
-            });
+        let kapat = crate::about::show(
+            ctx,
+            self.icon_big.as_ref(),
+            self.gh_tex.as_ref(),
+            env!("CARGO_PKG_VERSION"),
+            env!("JS_DERLEME"),
+        );
         if kapat {
             self.show_about = false;
         }

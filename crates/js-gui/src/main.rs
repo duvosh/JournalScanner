@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod about;
 mod api;
 mod app;
 mod crash;
