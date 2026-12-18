@@ -3440,6 +3440,102 @@ fn verify_quickplay_launcher_agent(
     true
 }
 
+/// Mod yükleyicilerinin sınıfı kendisi bulup çalıştırdığı ek açıklamalar / arayüzler (giriş noktası).
+const LOADER_ENTRY_TYPES: &[&str] = &[
+    "net/minecraftforge/fml/common/Mod",
+    "net/minecraftforge/fml/common/Mod$EventBusSubscriber",
+    "net/minecraftforge/eventbus/api/SubscribeEvent",
+    "net/minecraftforge/fml/common/eventhandler/SubscribeEvent",
+    "net/minecraftforge/fml/relauncher/IFMLLoadingPlugin",
+    "net/neoforged/fml/common/Mod",
+    "net/neoforged/fml/common/EventBusSubscriber",
+    "net/neoforged/bus/api/SubscribeEvent",
+    "cpw/mods/fml/common/Mod",
+    "cpw/mods/fml/common/eventhandler/SubscribeEvent",
+    "cpw/mods/modlauncher/api/ITransformationService",
+    "net/minecraft/launchwrapper/ITweaker",
+    "net/fabricmc/api/ModInitializer",
+    "net/fabricmc/api/ClientModInitializer",
+    "net/fabricmc/api/DedicatedServerModInitializer",
+    "net/fabricmc/loader/api/entrypoint/PreLaunchEntrypoint",
+    "org/quiltmc/qsl/base/api/entrypoint/ModInitializer",
+    "org/quiltmc/qsl/base/api/entrypoint/client/ClientModInitializer",
+    "org/spongepowered/asm/mixin/connect/IMixinConnector",
+    "org/spongepowered/asm/mixin/extensibility/IMixinConfigPlugin",
+];
+
+/// Sınıf düzeyinde erişilebilirlik (cömert, tespit gücünü düşürmeyecek şekilde): giriş noktaları
+/// mixin'ler, mod yükleyici ek açıklaması / arayüzü taşıyan sınıflar, jar'daki metin dosyalarında
+/// (mod tanımı, manifest, servis listesi, mixin ayarı ...) ya da herhangi bir sınıfın metinlerinde
+/// (yansıma) adı geçen sınıflardır; kenar, sabit havuzundaki her sınıf başvurusudur.
+/// Mod değilse ya da kod tam okunamıyorsa (ayrıştırılamayan / gizlenmiş / şifreli içerik) `None`:
+/// her sınıf erişilebilir sayılır.
+fn reachable_classes(evs: &[&ClassEv], files: &Files, is_mod: bool, opaque: bool) -> Option<HashSet<String>> {
+    if !is_mod || opaque || evs.iter().any(|e| !e.parse_ok) {
+        return None;
+    }
+    let mut text = String::new();
+    for (n, b) in files {
+        let l = py_lower(n);
+        let texty = [
+            ".json",
+            ".toml",
+            ".mf",
+            ".cfg",
+            ".properties",
+            ".yml",
+            ".yaml",
+            ".txt",
+            ".js",
+            ".json5",
+        ]
+        .iter()
+        .any(|x| l.ends_with(x))
+            || l.starts_with("meta-inf/services/");
+        if texty && b.len() <= (2 << 20) {
+            text.push_str(&String::from_utf8_lossy(b));
+            text.push('\n');
+        }
+    }
+    let strings: HashSet<&str> = evs.iter().flat_map(|e| e.strings.iter().map(|x| x.as_str())).collect();
+    let prefixes: Vec<&str> = strings
+        .iter()
+        .copied()
+        .filter(|x| x.len() >= 6 && (x.ends_with('.') || x.ends_with('/')))
+        .collect();
+    let names: HashSet<&str> = evs.iter().map(|e| e.name.as_str()).collect();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut work: Vec<&str> = Vec::new();
+    for e in evs {
+        let dotted = e.name.replace('/', ".");
+        let simple = e.name.rsplit('/').next().unwrap_or(&e.name);
+        let entry = e.is_mixin
+            || e.refs.iter().any(|r| LOADER_ENTRY_TYPES.contains(&r.as_str()))
+            || text.contains(&dotted)
+            || text.contains(e.name.as_str())
+            || strings.contains(dotted.as_str())
+            || strings.contains(e.name.as_str())
+            || (simple.len() >= 4 && strings.contains(simple))
+            || prefixes.iter().any(|p| dotted.starts_with(p) || e.name.starts_with(p));
+        if entry && seen.insert(e.name.clone()) {
+            work.push(e.name.as_str());
+        }
+    }
+    let by: HashMap<&str, &ClassEv> = evs.iter().map(|e| (e.name.as_str(), *e)).collect();
+    while let Some(c) = work.pop() {
+        let Some(e) = by.get(c) else { continue };
+        for r in &e.refs {
+            if names.contains(r.as_str()) && seen.insert(r.clone()) {
+                work.push(r.as_str());
+            }
+        }
+        if names.contains(e.super_.as_str()) && seen.insert(e.super_.clone()) {
+            work.push(e.super_.as_str());
+        }
+    }
+    Some(seen)
+}
+
 type RL = Vec<(String, String)>;
 fn loader_rows(l: &[(String, String)], lim: usize, kind: &str) -> RowGroup {
     let mut g = Vec::new();
@@ -3466,6 +3562,7 @@ fn loader_checks(
     trusted_infra: bool,
     opaque_bytes: u64,
     opaque_names: &[String],
+    reach: Option<&HashSet<String>>,
 ) {
     let agent_name = if agent.ok {
         replace_all(&agent.cls, ".", "/")
@@ -3505,8 +3602,29 @@ fn loader_checks(
     let mut rows_cip: RL = Vec::new();
     let mut rows_res: RL = Vec::new();
     let mut rows_jna: RL = Vec::new();
+    // Doğrulama: Attach / Instrumentation kodu moddaki hiçbir giriş noktasından erişilemeyen bir
+    // sınıftaysa (ör. moda gömülü Javassist / ByteBuddy kütüphanesinin hiç çağrılmayan yardımcısı)
+    // yükleyici kanıtı sayılmaz.
+    let mut dead_attach: Vec<String> = Vec::new();
     for e in evs {
+        let live = reach.is_none_or(|r| r.contains(&e.name));
+        if !live {
+            let has = e.calls.iter().any(|c| {
+                (c.owner.starts_with("com/sun/tools/attach/") || c.owner.starts_with("net/bytebuddy/agent/"))
+                    || c.owner == "java/lang/instrument/Instrumentation"
+            });
+            if has && dead_attach.len() < 6 {
+                dead_attach.push(dotted(&e.name));
+            }
+        }
         for c in &e.calls {
+            if !live
+                && (c.owner.starts_with("com/sun/tools/attach/")
+                    || c.owner.starts_with("net/bytebuddy/agent/")
+                    || c.owner == "java/lang/instrument/Instrumentation")
+            {
+                continue;
+            }
             let o = c.owner.as_str();
             let n = c.name.as_str();
             if (n == "getResourceAsStream" || n == "getResource")
@@ -3559,12 +3677,23 @@ fn loader_checks(
             }
         }
         let sl: HashSet<&str> = e.strings.iter().map(|s| s.as_str()).collect();
-        if sl.contains("com.sun.tools.attach.VirtualMachine") && (sl.contains("loadAgent") || sl.contains("attach")) {
+        if live
+            && sl.contains("com.sun.tools.attach.VirtualMachine")
+            && (sl.contains("loadAgent") || sl.contains("attach"))
+        {
             rows_attach.push((
                 e.name.clone(),
                 "yansıma ile VirtualMachine.attach/loadAgent".to_string(),
             ));
         }
+    }
+    if !dead_attach.is_empty() {
+        res.notes.push(format!(
+            "Doğrulama: {} Attach / Instrumentation kodu taşıyor ama moddaki hiçbir giriş noktasından \
+             (mod ana sınıfı, mixin, olay dinleyici, mod tanımı / manifest, yansıma) erişilmiyor — moda gömülü, \
+             kullanılmayan kütüphane kodu; yükleyici kanıtı sayılmadı",
+            dead_attach.join(", ")
+        ));
     }
     let has_attach = rows_attach
         .iter()
@@ -5645,6 +5774,12 @@ fn scan_jar_bytes_raw(
     }
     let qp_agent =
         !trust.infra && agent.ok && verify_quickplay_launcher_agent(&evs, &agent, obf_ratio, &hidden_classes, None);
+    let reach = reachable_classes(
+        &evs,
+        &files,
+        is_mod_meta && !agent.ok,
+        opaque_bytes > 0 || !hidden_classes.is_empty() || !encrypted_java.is_empty(),
+    );
     loader_checks(
         &mut res,
         &evs,
@@ -5658,6 +5793,7 @@ fn scan_jar_bytes_raw(
         trust.infra || qp_agent,
         opaque_bytes,
         &opaque_names,
+        reach.as_ref(),
     );
     let mut loader_found = false;
     for f in &res.findings {
@@ -6169,6 +6305,63 @@ mod tests {
         );
         z.add("com/boxtest/dev/DevShots.class", &cls);
         z.finish()
+    }
+
+    /// KubeJS Offline benzeri Forge modu: Javassist gömülü (HotSwapAgent: Attach API). `used`: mod
+    /// kendi kodundan HotSwapAgent'ı çağırıyor mu.
+    fn shaded_attach_jar(used: bool) -> Vec<u8> {
+        use crate::verify::testkit::{op, Cb};
+        let vm = "com/sun/tools/attach/VirtualMachine";
+        let mut a = Cb::default();
+        let at = a.mref(10, vm, "attach", "(Ljava/lang/String;)Lcom/sun/tools/attach/VirtualMachine;");
+        let la = a.mref(10, vm, "loadAgent", "(Ljava/lang/String;)V");
+        let rd = a.mref(11, "java/lang/instrument/Instrumentation", "redefineClasses", "([Ljava/lang/instrument/ClassDefinition;)V");
+        let s1 = a.string("1234");
+        let s2 = a.string("agent.jar");
+        let code = [
+            op(0x13, s1),
+            op(0xb8, at),
+            op(0x13, s2),
+            op(0xb6, la),
+            vec![0x01, 0x01],
+            op(0xb9, rd),
+            vec![0x01, 0x00, 0xb1],
+        ]
+        .concat();
+        let agent = a.build(
+            "pie/kubetest/javassist/util/HotSwapAgent",
+            "java/lang/Object",
+            &[("startAgent", "()V", 0x0009, 2, code)],
+        );
+        let mut m = Cb::default();
+        m.utf("Lnet/minecraftforge/fml/common/Mod;");
+        let sg = m.string("net.minecraft.client.Minecraft");
+        let mut mc = [op(0x13, sg), vec![0x57]].concat();
+        if used {
+            let sa = m.mref(10, "pie/kubetest/javassist/util/HotSwapAgent", "startAgent", "()V");
+            mc.extend(op(0xb8, sa));
+        }
+        mc.push(0xb1);
+        let main = m.build("pie/kubetest/KubeTest", "java/lang/Object", &[("init", "()V", 0x0009, 1, mc)]);
+        let mut z = ZipWriter::new();
+        z.add(
+            "META-INF/mods.toml",
+            b"modLoader=\"javafml\"\nloaderVersion=\"[47,)\"\nlicense=\"MIT\"\n[[mods]]\nmodId=\"kubetest\"\nversion=\"1.0\"\ndisplayName=\"Kube Test\"\n",
+        );
+        z.add("pie/kubetest/KubeTest.class", &main);
+        z.add("pie/kubetest/javassist/util/HotSwapAgent.class", &agent);
+        z.finish()
+    }
+
+    #[test]
+    fn gomulu_kutuphane_attach_kodu_kullanilmiyorsa_bulgu_degil() {
+        let r = scan_jar_bytes("kube.jar", &shaded_attach_jar(false), 0, "kube.jar", false, None);
+        assert!(r.meta.id.truthy, "mod tanımı okunmalı");
+        assert!(!r.findings.iter().any(|f| f.key == "injector"), "{:?}", r.findings);
+        assert!(r.notes.iter().any(|n| n.contains("HotSwapAgent")), "{:?}", r.notes);
+        // Mod kendi kodundan çağırıyorsa yükleyici bulgusu korunur (güç kaybı yok).
+        let r2 = scan_jar_bytes("kube.jar", &shaded_attach_jar(true), 0, "kube.jar", false, None);
+        assert!(r2.findings.iter().any(|f| f.key == "injector"), "{:?} {:?}", r2.findings, r2.notes);
     }
 
     #[test]

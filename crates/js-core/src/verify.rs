@@ -1075,6 +1075,12 @@ pub(crate) mod testkit {
             b.extend_from_slice(&u.to_be_bytes());
             self.add(b)
         }
+        pub(crate) fn string(&mut self, v: &str) -> u16 {
+            let u = self.utf(v);
+            let mut b = vec![8u8];
+            b.extend_from_slice(&u.to_be_bytes());
+            self.add(b)
+        }
         pub(crate) fn mref(&mut self, tag: u8, o: &str, n: &str, d: &str) -> u16 {
             let c = self.class(o);
             let nu = self.utf(n);
