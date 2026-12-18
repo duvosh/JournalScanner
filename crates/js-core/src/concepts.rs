@@ -168,8 +168,12 @@ static CONCEPT_TR: &[(&str, &str)] = &[
     ("M_KEY_WAS_PRESSED", "Bir tuşa basılıp basılmadığını okuyor."),
     ("M_OFFHAND_STACK", "Sol eldeki eşyayı okuyor."),
     (
+        "M_ON_EXPLOSION",
+        "Sunucudan gelen patlama paketini (patlama itmesi dahil) işleyen metot.",
+    ),
+    (
         "M_ON_VELOCITY",
-        "Sunucudan gelen geri tepme (knockback) paketini işleyen metot.",
+        "Sunucudan gelen vuruş geri tepmesi (hız / knockback) paketini işleyen metot.",
     ),
     ("M_PUSH_AWAY", "Varlıkların birbirini itmesini sağlayan metot."),
     ("M_REACH_CLIENT", "İstemcinin vuruş/etkileşim menzilini veren metot."),

@@ -1613,7 +1613,7 @@ dependencies = [
 
 [[package]]
 name = "js-cli"
-version = "2.0.24"
+version = "2.0.25"
 dependencies = [
  "js-core",
  "mimalloc",
@@ -1621,7 +1621,7 @@ dependencies = [
 
 [[package]]
 name = "js-core"
-version = "2.0.24"
+version = "2.0.25"
 dependencies = [
  "bzip2",
  "cab",
@@ -1648,7 +1648,7 @@ dependencies = [
 
 [[package]]
 name = "js-gui"
-version = "2.0.24"
+version = "2.0.25"
 dependencies = [
  "eframe",
  "egui",
@@ -1664,7 +1664,7 @@ dependencies = [
 
 [[package]]
 name = "js-native"
-version = "2.0.24"
+version = "2.0.25"
 dependencies = [
  "iced-x86",
  "memchr",

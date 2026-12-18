@@ -808,13 +808,14 @@ pub static MC_MEMBERS: &[McMember] = &[
     },
     McMember {
         key: "M_ON_VELOCITY",
-        inter: &["method_11124", "method_11132"],
-        names: &[
-            "handleExplosion",
-            "handleSetEntityMotion",
-            "onEntityVelocityUpdate",
-            "onExplosion",
-        ],
+        inter: &["method_11132"],
+        names: &["handleSetEntityMotion", "onEntityVelocityUpdate"],
+        owner: "NET",
+    },
+    McMember {
+        key: "M_ON_EXPLOSION",
+        inter: &["method_11124"],
+        names: &["handleExplosion", "onExplosion"],
         owner: "NET",
     },
     McMember {
@@ -1416,7 +1417,8 @@ pub static SIGNATURES: &[Signature] = &[
     Signature { key: "killaura", label: "KillAura (çevredeki varlıklara otomatik saldırı)", category: "KESIN_HILE", scope: "method", explain: "Aynı kod zincirinde dünyadaki varlık listesini tarayıp oyuncuyu hedefe döndürüyor ve saldırı çağırıyor.", groups: &[&[SigAlt { concept: "M_ATTACK_ENTITY", kinds: &["call", "access"] }, SigAlt { concept: "C_INTERACT_ENTITY_PKT", kinds: &["ref"] }], &[SigAlt { concept: "M_GET_ENTITIES", kinds: &["call"] }, SigAlt { concept: "M_GET_PLAYERS", kinds: &["call"] }], &[SigAlt { concept: "X_PLAYER_ROTATE", kinds: &["call"] }]], exclude: &[], unit_groups: &[], suppressed_by: &[], chain_only: false, side: "client" },
     Signature { key: "reach", label: "Reach (menzil uzatma)", category: "KESIN_HILE", scope: "method", explain: "İstemcinin saldırı/etkileşim menzilini veren metodun sonucunu mixin ile değiştiriyor (sunucu özniteliği okunmadan - yalnızca istemci tarafında menzil uzatma).", groups: &[&[SigAlt { concept: "M_REACH_CLIENT", kinds: &["mod"] }]], exclude: &[SigAlt { concept: "M_ATTRIBUTE_VALUE", kinds: &["call"] }], unit_groups: &[], suppressed_by: &[], chain_only: false, side: "client" },
     Signature { key: "reach_player", label: "Reach (oyuncu menzil değeri değiştirme)", category: "KESIN_HILE", scope: "method", explain: "İstemci oyuncusunun (ClientPlayerEntity) blok/varlık etkileşim menzilini veren metodun sonucunu mixin ile değiştiriyor (sunucu özniteliği okunmadan).", groups: &[&[SigAlt { concept: "M_REACH_PLAYER", kinds: &["mod"] }], &[SigAlt { concept: "C_CLIENT_PLAYER", kinds: &["ref"] }]], exclude: &[SigAlt { concept: "M_ATTRIBUTE_VALUE", kinds: &["call"] }], unit_groups: &[], suppressed_by: &[], chain_only: false, side: "client" },
-    Signature { key: "velocity", label: "Velocity / Anti-Knockback", category: "KESIN_HILE", scope: "method", explain: "Sunucudan gelen geri tepme (velocity / patlama itmesi) paketinin istemcide işlenmesini mixin ile iptal ediyor / değiştiriyor.", groups: &[&[SigAlt { concept: "M_ON_VELOCITY", kinds: &["mod"] }]], exclude: &[], unit_groups: &[], suppressed_by: &[], chain_only: false, side: "client" },
+    Signature { key: "velocity", label: "Geri tepme kaldırma (Velocity / Anti-Knockback)", category: "KESIN_HILE", scope: "method", explain: "Vuruş / ok / iteleme sonrası sunucunun oyuncuya gönderdiği geri tepme (hız) paketinin istemcide işlenmesini mixin ile iptal ediyor ya da değiştiriyor: oyuncu vurulunca geri gitmez ya da daha az gider.", groups: &[&[SigAlt { concept: "M_ON_VELOCITY", kinds: &["mod"] }]], exclude: &[], unit_groups: &[], suppressed_by: &[], chain_only: false, side: "client" },
+    Signature { key: "velocity_explosion", label: "Patlama geri tepmesini kaldırma (Anti-Explosion Knockback)", category: "KESIN_HILE", scope: "method", explain: "TNT / end kristali / respawn anchor patlamasında sunucunun gönderdiği patlama paketinin (oyuncuya uygulanan patlama itmesi) istemcide işlenmesini mixin ile iptal ediyor ya da değiştiriyor: patlama oyuncuyu fırlatmaz.", groups: &[&[SigAlt { concept: "M_ON_EXPLOSION", kinds: &["mod"] }]], exclude: &[], unit_groups: &[], suppressed_by: &[], chain_only: false, side: "client" },
     Signature { key: "velocity_player", label: "Velocity / Anti-Knockback (oyuncu hızını engelleme)", category: "KESIN_HILE", scope: "method", explain: "İstemci oyuncusuna sunucudan uygulanan hızı (setVelocityClient) mixin ile iptal ediyor / değiştiriyor.", groups: &[&[SigAlt { concept: "M_SET_VELOCITY_CLIENT", kinds: &["mod"] }], &[SigAlt { concept: "C_CLIENT_PLAYER", kinds: &["ref"] }]], exclude: &[], unit_groups: &[], suppressed_by: &[], chain_only: false, side: "client" },
     Signature { key: "esp", label: "ESP / Wallhack (oyuncuları duvar arkasından parlatma)", category: "KESIN_HILE", scope: "method", explain: "Varlıkların parlama/outline kararını veren metodun sonucunu değiştirip OYUNCULARI parlatiyor; duvar arkasındaki oyuncuları gösterir.", groups: &[&[SigAlt { concept: "M_HAS_OUTLINE_CLIENT", kinds: &["mod"] }], &[SigAlt { concept: "C_PLAYER", kinds: &["ref"] }, SigAlt { concept: "C_ABSTRACT_CLIENT_PLAYER", kinds: &["ref"] }, SigAlt { concept: "M_GET_PLAYERS", kinds: &["call"] }]], exclude: &[], unit_groups: &[], suppressed_by: &[], chain_only: false, side: "client" },
     Signature { key: "fastbreak", label: "FastBreak (hızlı blok kırma)", category: "KESIN_HILE", scope: "method", explain: "Blok kırma bekleme süresini SIFIRLIYOR (ya da ayardan gelen değerle değiştiriyor) / kırma ilerlemesine KODLA YAZIYOR.", groups: &[&[SigAlt { concept: "F_BREAKING_COOLDOWN", kinds: &["write0", "mod"] }, SigAlt { concept: "F_CURRENT_BREAKING_PROGRESS", kinds: &["write", "mod"] }]], exclude: &[], unit_groups: &[], suppressed_by: &["attack_through"], chain_only: true, side: "client" },

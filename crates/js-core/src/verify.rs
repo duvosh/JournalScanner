@@ -30,6 +30,8 @@ pub enum Base {
     Other,
     /// Sayı / sabit.
     Prim,
+    /// Mixin geri çağırma nesnesi (CallbackInfo / CallbackInfoReturnable) parametresi.
+    Ci,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -75,6 +77,12 @@ pub struct MethodInfo {
     pub render: bool,
     /// Bytecode sonuna kadar yorumlanabildi.
     pub ok: bool,
+    /// CallbackInfo parametresi var.
+    pub has_ci: bool,
+    /// CallbackInfo üzerinde `cancel` / `setReturnValue` çağrılıyor (orijinal metodu iptal eder / sonucunu değiştirir).
+    pub ci_cancel: bool,
+    /// CallbackInfo başka bir metoda / alana / diziye / lambdaya veriliyor (orada iptal edilebilir).
+    pub ci_escape: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -104,6 +112,10 @@ const CLIENT_TYPES: &[&str] = &[
     "net/minecraft/class_634",
     "net/minecraft/client/network/ClientPlayNetworkHandler",
     "net/minecraft/client/multiplayer/ClientPacketListener",
+];
+const CI_TYPES: &[&str] = &[
+    "org/spongepowered/asm/mixin/injection/callback/CallbackInfo",
+    "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable",
 ];
 const RENDER_TYPES: &[&str] = &[
     "net/minecraft/class_4587",
@@ -148,7 +160,9 @@ fn derived(ob: Base, desc: &str) -> Base {
 /// Tür tanımlayıcısından (`Lx/y/Z;`) bilinen kaynak.
 fn type_base(desc: &str) -> Option<Base> {
     let t = desc.strip_prefix('L')?.strip_suffix(';')?;
-    if LOCAL_TYPES.contains(&t) {
+    if CI_TYPES.contains(&t) {
+        Some(Base::Ci)
+    } else if LOCAL_TYPES.contains(&t) {
         Some(Base::Local)
     } else if CLIENT_TYPES.contains(&t) {
         Some(Base::Client)
@@ -413,9 +427,12 @@ pub fn analyze(data: &[u8], want: &dyn Fn(&str, &str) -> bool) -> Option<Flow> {
                 desc: m.desc.clone(),
                 render,
                 ok: true,
+                has_ci: params.iter().any(|t| type_base(t) == Some(Base::Ci)),
+                ..Default::default()
             };
             if let Some((s, l)) = m.code {
                 let st = m.access & 0x0008 != 0;
+                let mut ci = (false, false);
                 let ok = interp(
                     &pool,
                     &data[s..s + l],
@@ -429,8 +446,11 @@ pub fn analyze(data: &[u8], want: &dyn Fn(&str, &str) -> bool) -> Option<Flow> {
                     &fbase,
                     &mut puts,
                     &mut sites,
+                    &mut ci,
                 );
                 info.ok = ok;
+                info.ci_cancel = ci.0;
+                info.ci_escape = ci.1;
                 if !ok {
                     complete = false;
                 }
@@ -473,6 +493,7 @@ fn interp(
     fbase: &HashMap<u32, Base>,
     puts: &mut HashMap<u32, Vec<Base>>,
     sites: &mut Vec<Site>,
+    ci: &mut (bool, bool),
 ) -> bool {
     let mut loc: Vec<V> = vec![V::of(Base::Other); max_locals.max(1) + 4];
     let mut li = 0usize;
@@ -601,7 +622,9 @@ fn interp(
                 loc[i] = v;
             }
             0x4f..=0x56 => {
-                pop!();
+                if pop!().b == Base::Ci {
+                    ci.1 = true;
+                }
                 pop!();
                 pop!();
             }
@@ -791,6 +814,9 @@ fn interp(
                 len = q - p;
             }
             0xac..=0xb1 => {
+                if op == 0xb0 && st.last().is_some_and(|v| v.b == Base::Ci) {
+                    ci.1 = true;
+                }
                 st.clear();
                 dead = true;
             }
@@ -820,7 +846,9 @@ fn interp(
                         st.push(V { b, f: NOF, w });
                     }
                     0xb3 => {
-                        pop!();
+                        if pop!().b == Base::Ci {
+                            ci.1 = true;
+                        }
                     }
                     0xb4 => {
                         let obj = pop!();
@@ -848,6 +876,9 @@ fn interp(
                     }
                     _ => {
                         let val = pop!();
+                        if val.b == Base::Ci {
+                            ci.1 = true;
+                        }
                         let obj = pop!();
                         let ob = resolve(obj);
                         if o == this_class && obj.b == Base::This {
@@ -879,9 +910,14 @@ fn interp(
                 len = if op == 0xb9 { 5 } else { 3 };
                 let (ps, ret) = split_desc(&d);
                 for _ in 0..ps.len() {
-                    pop!();
+                    if pop!().b == Base::Ci {
+                        ci.1 = true;
+                    }
                 }
                 let recv = if op == 0xb8 { V::of(Base::Other) } else { pop!() };
+                if recv.b == Base::Ci && (nm == "cancel" || nm == "setReturnValue") {
+                    ci.0 = true;
+                }
                 let rb = resolve(recv);
                 if want(&o, &nm) {
                     sites.push(Site {
@@ -911,7 +947,9 @@ fn interp(
                 let d = pool.nat_desc(rd2(p + 1));
                 let (ps, ret) = split_desc(&d);
                 for _ in 0..ps.len() {
-                    pop!();
+                    if pop!().b == Base::Ci {
+                        ci.1 = true;
+                    }
                 }
                 if ret != "V" {
                     st.push(V {
@@ -1094,6 +1132,115 @@ pub(crate) mod testkit {
             r.extend_from_slice(&nt.to_be_bytes());
             self.add(r)
         }
+        pub(crate) fn int(&mut self, v: i32) -> u16 {
+            let mut b = vec![3u8];
+            b.extend_from_slice(&v.to_be_bytes());
+            self.add(b)
+        }
+        /// Ek açıklama kodlar: (tür tanımlayıcısı, [(ad, değer)]).
+        pub(crate) fn ann(&mut self, ty: &str, pairs: &[(&str, Av)]) -> Vec<u8> {
+            let mut o = Vec::new();
+            let t = self.utf(ty);
+            o.extend_from_slice(&t.to_be_bytes());
+            o.extend_from_slice(&(pairs.len() as u16).to_be_bytes());
+            for (k, v) in pairs {
+                let ki = self.utf(k);
+                o.extend_from_slice(&ki.to_be_bytes());
+                self.ev(v, &mut o);
+            }
+            o
+        }
+        fn ev(&mut self, v: &Av, o: &mut Vec<u8>) {
+            match v {
+                Av::S(x) => {
+                    o.push(b's');
+                    let i = self.utf(x);
+                    o.extend_from_slice(&i.to_be_bytes());
+                }
+                Av::C(x) => {
+                    o.push(b'c');
+                    let i = self.utf(x);
+                    o.extend_from_slice(&i.to_be_bytes());
+                }
+                Av::Z(b) => {
+                    o.push(b'Z');
+                    let i = self.int(*b as i32);
+                    o.extend_from_slice(&i.to_be_bytes());
+                }
+                Av::Arr(xs) => {
+                    o.push(b'[');
+                    o.extend_from_slice(&(xs.len() as u16).to_be_bytes());
+                    for x in xs {
+                        self.ev(x, o);
+                    }
+                }
+            }
+        }
+        fn ann_attr(&mut self, anns: &[Vec<u8>], out: &mut Vec<u8>) {
+            let an = self.utf("RuntimeInvisibleAnnotations");
+            out.extend_from_slice(&an.to_be_bytes());
+            let body: Vec<u8> = anns.concat();
+            out.extend_from_slice(&((body.len() + 2) as u32).to_be_bytes());
+            out.extend_from_slice(&(anns.len() as u16).to_be_bytes());
+            out.extend_from_slice(&body);
+        }
+        /// Ek açıklamalı sınıf: sınıf ek açıklamaları + metot başına ek açıklamalar.
+        pub(crate) fn build_ex(
+            mut self,
+            name: &str,
+            sup: &str,
+            class_anns: &[Vec<u8>],
+            methods: &[(&str, &str, u16, u16, Vec<u8>, Vec<Vec<u8>>)],
+        ) -> Vec<u8> {
+            let this_c = self.class(name);
+            let sup_c = self.class(sup);
+            let code_u = self.utf("Code");
+            let mn: Vec<(u16, u16)> = methods.iter().map(|m| (self.utf(m.0), self.utf(m.1))).collect();
+            // ek açıklama özniteliklerini önce kur (havuz tamamlansın)
+            let mut mattrs: Vec<Vec<u8>> = Vec::new();
+            for m in methods {
+                let mut a = Vec::new();
+                if !m.5.is_empty() {
+                    self.ann_attr(&m.5, &mut a);
+                }
+                mattrs.push(a);
+            }
+            let mut cattr = Vec::new();
+            if !class_anns.is_empty() {
+                self.ann_attr(class_anns, &mut cattr);
+            }
+            let mut out = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52];
+            out.extend_from_slice(&((self.cp.len() + 1) as u16).to_be_bytes());
+            for e in &self.cp {
+                out.extend_from_slice(e);
+            }
+            out.extend_from_slice(&[0, 0x21]);
+            out.extend_from_slice(&this_c.to_be_bytes());
+            out.extend_from_slice(&sup_c.to_be_bytes());
+            out.extend_from_slice(&[0, 0, 0, 0]);
+            out.extend_from_slice(&(methods.len() as u16).to_be_bytes());
+            for (i, (_, _, acc, ml, code, anns)) in methods.iter().enumerate() {
+                out.extend_from_slice(&acc.to_be_bytes());
+                out.extend_from_slice(&mn[i].0.to_be_bytes());
+                out.extend_from_slice(&mn[i].1.to_be_bytes());
+                out.extend_from_slice(&(if anns.is_empty() { 1u16 } else { 2u16 }).to_be_bytes());
+                out.extend_from_slice(&code_u.to_be_bytes());
+                out.extend_from_slice(&((12 + code.len()) as u32).to_be_bytes());
+                out.extend_from_slice(&16u16.to_be_bytes());
+                out.extend_from_slice(&ml.to_be_bytes());
+                out.extend_from_slice(&(code.len() as u32).to_be_bytes());
+                out.extend_from_slice(code);
+                out.extend_from_slice(&[0, 0, 0, 0]);
+                out.extend_from_slice(&mattrs[i]);
+            }
+            if cattr.is_empty() {
+                out.extend_from_slice(&[0, 0]);
+            } else {
+                out.extend_from_slice(&[0, 1]);
+                out.extend_from_slice(&cattr);
+            }
+            out
+        }
         pub(crate) fn build(mut self, name: &str, sup: &str, methods: &[(&str, &str, u16, u16, Vec<u8>)]) -> Vec<u8> {
             let this_c = self.class(name);
             let sup_c = self.class(sup);
@@ -1125,6 +1272,14 @@ pub(crate) mod testkit {
             out.extend_from_slice(&[0, 0]);
             out
         }
+    }
+
+    /// Ek açıklama değeri (test).
+    pub(crate) enum Av {
+        S(String),
+        C(String),
+        Z(bool),
+        Arr(Vec<Av>),
     }
 
     pub(crate) fn op(o: u8, i: u16) -> Vec<u8> {
@@ -1239,6 +1394,40 @@ mod tests {
         assert!(rejection(&f3, &f3.sites[0], false).is_some());
         // bozuk bayt: analiz yok (hiçbir şey reddedilmez)
         assert!(analyze(b"\xCA\xFE\xBA\xBE", &want).is_none());
+    }
+
+    #[test]
+    fn geri_cagirma_iptali() {
+        let cit = "org/spongepowered/asm/mixin/injection/callback/CallbackInfo";
+        let mut cb = Cb::default();
+        let cancel = cb.mref(10, cit, "cancel", "()V");
+        let is_c = cb.mref(10, cit, "isCancelled", "()Z");
+        let post = cb.mref(10, "a/Bus", "post", "(Ljava/lang/Object;)V");
+        let d = "(Lnet/minecraft/class_2743;Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V";
+        // h1: yalnızca gözlem (paket okunur, ci'ye dokunulmaz)
+        let h1 = vec![0xb1];
+        // h2: ci.cancel()
+        let h2 = [vec![0x2c], op(0xb6, cancel), vec![0xb1]].concat();
+        // h3: ci olay sistemine veriliyor (orada iptal edilebilir)
+        let h3 = [vec![0x2c], op(0xb8, post), vec![0xb1]].concat();
+        // h4: yalnızca ci.isCancelled() okunuyor
+        let h4 = [vec![0x2c], op(0xb6, is_c), vec![0x57, 0xb1]].concat();
+        let data = cb.build(
+            "a/Mx",
+            "java/lang/Object",
+            &[
+                ("h1", d, 2, 3, h1),
+                ("h2", d, 2, 3, h2),
+                ("h3", d, 2, 3, h3),
+                ("h4", d, 2, 3, h4),
+            ],
+        );
+        let fl = analyze(&data, &|_, _| false).unwrap();
+        let m = |n: &str| fl.methods.iter().find(|x| x.name == n).unwrap().clone();
+        assert!(m("h1").has_ci && !m("h1").ci_cancel && !m("h1").ci_escape);
+        assert!(m("h2").ci_cancel);
+        assert!(m("h3").ci_escape && !m("h3").ci_cancel);
+        assert!(!m("h4").ci_cancel && !m("h4").ci_escape);
     }
 
     #[test]

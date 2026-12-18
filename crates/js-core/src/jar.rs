@@ -1208,6 +1208,7 @@ fn build_class_ev(entry: &str, data: &[u8], refmap: &Refmap) -> Result<EvP, Clas
         ev.refs.insert(t.clone());
     }
 
+    let mut ci_flow: Option<Option<crate::verify::Flow>> = None;
     for ma in &ci.method_annotations {
         let t = &ma.a.r#type;
         if t.is_empty() {
@@ -1306,7 +1307,26 @@ fn build_class_ev(entry: &str, data: &[u8], refmap: &Refmap) -> Result<EvP, Clas
         if short_t == "Inject" {
             if let Some(c) = ma.a.get("cancellable") {
                 if c.k == AvKind::Int && c.iv == 1 {
-                    short_t = "Inject(cancellable)".to_string();
+                    // Doğrulama: metot gövdesi okunur; CallbackInfo üzerinde cancel / setReturnValue
+                    // hiç çağrılmıyor ve CallbackInfo başka yere de verilmiyorsa bu enjeksiyon orijinal
+                    // metodu iptal edemez / değiştiremez: yalnızca gözlemdir.
+                    let fl = ci_flow.get_or_insert_with(|| crate::verify::analyze(data, &|_, _| false));
+                    let observe = fl.as_ref().is_some_and(|f| {
+                        f.methods
+                            .iter()
+                            .find(|m| m.name == *mname && m.desc == ma.mdesc)
+                            .is_some_and(|m| m.ok && m.has_ci && !m.ci_cancel && !m.ci_escape)
+                    });
+                    if observe {
+                        ev.vnotes.push(format!(
+                            "{}.{}: @Inject(cancellable) ama gövdede iptal yok (cancel / setReturnValue çağrılmıyor, \
+                             CallbackInfo başka yere verilmiyor) — yalnızca gözlem",
+                            short_cls(&ev.name),
+                            mname
+                        ));
+                    } else {
+                        short_t = "Inject(cancellable)".to_string();
+                    }
                 }
             }
         }
@@ -2486,6 +2506,85 @@ const LEGIT_AGENT_PKGS: &[&str] = &[
     "org/mockito/",
     "net/bytebuddy/agent/Installer",
 ];
+/// Minecraft'a özgü hedef sözcükleri (mod yükleyici altyapısı adları HARİÇ).
+const MC_SPECIFIC_WORDS: &[&str] = &["minecraft", "com/mojang/blaze3d", "com.mojang.blaze3d", "lwjgl"];
+
+/// Metin dosyası (hedef listesi / yapılandırma) Minecraft'ı hedefliyor mu. İkili dosyalar (NUL içeren)
+/// atlanır. Tam JVM metot imzaları (`(…)R`) çıkarılır: başka bir sınıfın metodunun imzasında tip olarak
+/// geçen Minecraft tipi hedef değildir; sahip / hedef konumundaki ad hedeftir.
+fn text_targets_mc(b: &[u8]) -> bool {
+    if b.len() > 4 * 1024 * 1024 || b.iter().take(4096).any(|&c| c == 0) {
+        return false;
+    }
+    let t = String::from_utf8_lossy(b);
+    let cs: Vec<char> = t.chars().collect();
+    // JVM alan tipi: `[`* sonra ilkel harf ya da `Lad/ad;`. Dönen: tipin bittiği konum.
+    fn field_type(cs: &[char], mut i: usize) -> Option<usize> {
+        while i < cs.len() && cs[i] == '[' {
+            i += 1;
+        }
+        match cs.get(i)? {
+            'B' | 'C' | 'D' | 'F' | 'I' | 'J' | 'S' | 'Z' => Some(i + 1),
+            'L' => {
+                let mut j = i + 1;
+                while j < cs.len() && (cs[j].is_ascii_alphanumeric() || matches!(cs[j], '/' | '_' | '$')) {
+                    j += 1;
+                }
+                (j > i + 1 && cs.get(j) == Some(&';')).then_some(j + 1)
+            }
+            _ => None,
+        }
+    }
+    // `(` konumunda tam bir metot imzası başlıyorsa bittiği konum.
+    fn method_desc(cs: &[char], i: usize) -> Option<usize> {
+        let mut j = i + 1;
+        while cs.get(j)? != &')' {
+            j = field_type(cs, j)?;
+        }
+        j += 1;
+        if cs.get(j) == Some(&'V') {
+            Some(j + 1)
+        } else {
+            field_type(cs, j)
+        }
+    }
+    let mut out = String::with_capacity(t.len());
+    let mut i = 0;
+    while i < cs.len() {
+        if cs[i] == '(' {
+            if let Some(e) = method_desc(&cs, i) {
+                out.push_str("()");
+                i = e;
+                continue;
+            }
+        }
+        out.push(cs[i]);
+        i += 1;
+    }
+    let l = py_lower(&out);
+    l.contains("net/minecraft")
+        || l.contains("net.minecraft")
+        || has_any(&l, MC_SPECIFIC_WORDS)
+        || l.contains("javaw")
+        || has_mc_mapping_name(&out)
+}
+
+/// Minecraft eşleme adı (Fabric intermediary `class_123` / `method_123` / `field_123`, Forge SRG
+/// `func_123_` / `field_123_`, `m_123_` / `f_123_`) içeriyor mu: rakamla devam eden önek.
+fn has_mc_mapping_name(s: &str) -> bool {
+    for p in ["class_", "method_", "field_", "func_", "m_", "f_"] {
+        let mut from = 0;
+        while let Some(i) = s[from..].find(p) {
+            let at = from + i;
+            let before_ok = at == 0 || !s.as_bytes()[at - 1].is_ascii_alphanumeric();
+            if before_ok && s.as_bytes().get(at + p.len()).is_some_and(|c| c.is_ascii_digit()) {
+                return true;
+            }
+            from = at + p.len();
+        }
+    }
+    false
+}
 const GAME_TARGET_WORDS: &[&str] = &[
     "minecraft",
     "javaw",
@@ -3563,6 +3662,9 @@ fn loader_checks(
     opaque_bytes: u64,
     opaque_names: &[String],
     reach: Option<&HashSet<String>>,
+    files: &Files,
+    text_res: &Files,
+    has_nested_jar: bool,
 ) {
     let agent_name = if agent.ok {
         replace_all(&agent.cls, ".", "/")
@@ -3757,6 +3859,101 @@ fn loader_checks(
             ),
             cat_rows(cat_rows(cat_rows(rows(&rows_attach), rows(&i2)), rows(&n1)), rows(&c1)),
         );
+        return;
+    }
+    // Doğrulama: agent'ın Minecraft'a özgü bir hedefi var mı. Bakılan yerler: agent'ın tüm sınıflarının
+    // başvuruları (net/minecraft, com/mojang, LWJGL) ve sabit dizgeleri (oyun / istemci adı, Fabric / Forge
+    // eşleme adları) ile JAR'daki metin dosyaları (hedef listesi olabilir; yalnızca başka bir sınıfın metot
+    // imzasında geçen `Lnet/minecraft/...;` tip adı hedef değildir). Yalnızca mod yükleyici altyapısını
+    // (Fabric Knot, Mixin) anan, Minecraft'ı hiç hedeflemeyen, gizlenmemiş / kod indirmeyen / bellekte kod
+    // tanımlamayan ve dışarıdan JAR yüklemeyen agent genel bir araçtır (profil, izleme).
+    let code_mc = evs.iter().any(|e| {
+        e.strings.iter().any(|s| {
+            let l = py_lower(s);
+            has_any(&l, MC_SPECIFIC_WORDS)
+                || has_mc_mapping_name(s)
+                || crate::data::STRONG_CHEAT_TERMS.iter().any(|t| l.contains(t))
+        }) || e
+            .refs
+            .iter()
+            .any(|r| r.starts_with("net/minecraft/") || r.starts_with("com/mojang/") || r.starts_with("org/lwjgl/"))
+            || e.calls.iter().any(|c| {
+                c.owner.starts_with("net/minecraft/")
+                    || c.owner.starts_with("com/mojang/")
+                    || c.owner.starts_with("org/lwjgl/")
+            })
+    });
+    let text_mc = files.iter().chain(text_res.iter()).any(|(n, b)| {
+        let l = py_lower(n);
+        !l.ends_with(".class") && text_targets_mc(b)
+    });
+    // Minecraft başvurusu olmayan bir agent oyunun nesnelerine ancak dizge adıyla yansıma (alan / metot
+    // arama, Unsafe) ile ulaşabilir; bu varsa genel araç sayılmaz.
+    let reflects_members = evs.iter().any(|e| {
+        e.calls.iter().any(|c| {
+            ((c.owner == "java/lang/Class")
+                && matches!(
+                    c.name.as_str(),
+                    "getDeclaredField"
+                        | "getDeclaredMethod"
+                        | "getField"
+                        | "getMethod"
+                        | "getDeclaredFields"
+                        | "getDeclaredMethods"
+                ))
+                || (c.owner == "java/lang/invoke/MethodHandles$Lookup"
+                    && matches!(
+                        c.name.as_str(),
+                        "findVirtual"
+                            | "findStatic"
+                            | "findGetter"
+                            | "findSetter"
+                            | "findStaticGetter"
+                            | "findStaticSetter"
+                            | "findVarHandle"
+                    ))
+                || c.owner == "sun/misc/Unsafe"
+                || c.owner == "jdk/internal/misc/Unsafe"
+        })
+    });
+    let appends_jar = evs.iter().any(|e| {
+        e.calls.iter().any(|c| {
+            c.owner == "java/lang/instrument/Instrumentation"
+                && (c.name == "appendToBootstrapClassLoaderSearch" || c.name == "appendToSystemClassLoaderSearch")
+        })
+    });
+    // Dışarıdan değil kendi içindeki JAR'ı (yükleyici yükü) sınıf yoluna ekliyor olmalı; o JAR ayrıca taranır.
+    let own_payload = has_nested_jar || files.iter().any(|(n, _)| py_lower(n).ends_with(".jar"));
+    let hides_code = obf
+        || !rows_net.is_empty()
+        || !rows_cip.is_empty()
+        || !rows_def.is_empty()
+        || !hidden_classes.is_empty()
+        || opaque_bytes > 0;
+    // Gömülü yerel kütüphaneler (ör. profil aracının DLL'i) de temiz olmalı: enjektör ya da riskli yerel kod
+    // varsa bu yol alınmaz ve olağan denetim sürer.
+    let natives_clean = nested_pe.iter().take(24).all(|np| {
+        let mut ex = String::new();
+        let mut evd: StrList = Vec::new();
+        !pe_injector_check(&np.1, &mut ex, &mut evd) && crate::native::native_assess(&np.1).is_none()
+    });
+    if agent.ok
+        && !rows_instr.is_empty()
+        && !legit
+        && !code_mc
+        && !text_mc
+        && !reflects_members
+        && !hides_code
+        && natives_clean
+        && (!appends_jar || own_payload)
+    {
+        res.notes.push(format!(
+            "Doğrulama: Java agent ({}: {}) Instrumentation kullanıyor ama Minecraft'ı hiç hedeflemiyor \
+             (sınıflarında ve hedef listelerinde Minecraft sınıf / üye başvurusu, eşleme adı ya da oyun adı yok; \
+             yalnızca mod yükleyici altyapısını anıyor); kod gizlemiyor, indirmiyor, bellekte tanımlamıyor, \
+             dışarıdan JAR yüklemiyor — genel araç (ör. performans profili / izleme), hile kanıtı değil",
+            agent.kind, agent.cls
+        ));
         return;
     }
     if agent.ok
@@ -4644,7 +4841,7 @@ fn behavior_family(key: &str) -> Option<&'static str> {
     let sig = SIGNATURES.iter().find(|s| s.key == key && s.category == "KESIN_HILE")?;
     Some(match sig.key {
         "reach_player" => "reach",
-        "velocity_player" => "velocity",
+        "velocity_player" | "velocity_explosion" => "velocity",
         "nofall_packet" => "nofall",
         k => k,
     })
@@ -5101,6 +5298,10 @@ fn scan_jar_bytes_raw(
     }
 
     let mut files: Files = Vec::new();
+    // Metin kaynakları (hedef listesi / yapılandırma olabilecek, NUL içermeyen küçük dosyalar): yalnızca
+    // agent doğrulamasında okunur.
+    let mut text_res: Files = Vec::new();
+    let mut text_res_bytes = 0usize;
     let mut class_entries: Vec<(String, Bytes)> = Vec::new();
     let mut sources: Vec<(String, Bytes)> = Vec::new();
     let mut pe_entries: Vec<(String, Bytes)> = Vec::new();
@@ -5224,6 +5425,14 @@ fn scan_jar_bytes_raw(
                 Some(i) => files[i].1 = b,
                 None => files.push((n.clone(), b)),
             }
+        } else if b.len() < (2 << 20)
+            && text_res.len() < 256
+            && text_res_bytes + b.len() < (32 << 20)
+            && !ends_any(&low, ASSET_EXT)
+            && !b.iter().take(4096).any(|&c| c == 0)
+        {
+            text_res_bytes += b.len();
+            text_res.push((n.clone(), b));
         }
     }
     for ce in &class_entries {
@@ -5794,6 +6003,9 @@ fn scan_jar_bytes_raw(
         opaque_bytes,
         &opaque_names,
         reach.as_ref(),
+        &files,
+        &text_res,
+        !nested.is_empty(),
     );
     let mut loader_found = false;
     for f in &res.findings {
@@ -5890,7 +6102,7 @@ fn scan_jar_bytes_raw(
         let vn: StrList = mod_evs.iter().flat_map(|e| e.vnotes.iter().cloned()).collect();
         if !vn.is_empty() {
             res.notes.push(format!(
-                "Doğrulama: {} eşleşmede sınıfın tamamı okundu; oyuncunun kendisine uygulanmadığı görüldü ve bulgu sayılmadı:",
+                "Doğrulama: {} eşleşmede sınıfın tamamı okundu; gerçek bir hile eylemi olmadığı görüldü ve bulgu sayılmadı:",
                 vn.len()
             ));
             for x in vn.iter().take(8) {
@@ -6367,6 +6579,85 @@ mod tests {
         z.finish()
     }
 
+    /// Profil aracı benzeri agent: 0 = Minecraft'ı hedeflemiyor (yalnızca yükleyici altyapısı + istemci adı,
+    /// hedef listesinde Minecraft tipi yalnızca imzada), 1 = kodda Minecraft eşleme adı, 2 = hedef listesinde
+    /// Minecraft sınıfı sahip konumunda, 3 = dizge adıyla alan yansıması.
+    fn profiler_agent_jar(variant: u8) -> Vec<u8> {
+        use crate::verify::testkit::{op, Cb};
+        let mut a = Cb::default();
+        let add = a.mref(
+            11,
+            "java/lang/instrument/Instrumentation",
+            "addTransformer",
+            "(Ljava/lang/instrument/ClassFileTransformer;)V",
+        );
+        let s1 = a.string("net/fabricmc/loader/impl/launch/knot/KnotClassDelegate");
+        let s2 = a.string("isFeatherClass");
+        let mut code = [op(0x13, s1), vec![0x57], op(0x13, s2), vec![0x57]].concat();
+        if variant == 1 {
+            let s3 = a.string("net/minecraft/class_746");
+            code.extend([op(0x13, s3), vec![0x57]].concat());
+        }
+        if variant == 3 {
+            let gf = a.mref(
+                10,
+                "java/lang/Class",
+                "getDeclaredField",
+                "(Ljava/lang/String;)Ljava/lang/reflect/Field;",
+            );
+            code.extend([vec![0x01, 0x01], op(0xb6, gf), vec![0x57]].concat());
+        }
+        code.extend([vec![0x2b, 0x01], op(0xb9, add), vec![0x01, 0x00, 0xb1]].concat());
+        let agent = a.build(
+            "gg/test/profiler/Agent",
+            "java/lang/Object",
+            &[(
+                "premain",
+                "(Ljava/lang/String;Ljava/lang/instrument/Instrumentation;)V",
+                0x0009,
+                2,
+                code,
+            )],
+        );
+        let list: &[u8] = if variant == 2 {
+            b"PROFILED_METHODS net/minecraft/class_746#method_5762()V\n"
+        } else {
+            b"root net/test/feather\nPROFILED_METHODS net/test/feather/kbv#getBuffer(Lnet/minecraft/class_1921;)Lnet/minecraft/class_4588;\n"
+        };
+        let mut z = ZipWriter::new();
+        z.add(
+            "META-INF/MANIFEST.MF",
+            b"Manifest-Version: 1.0\r\nPremain-Class: gg.test.profiler.Agent\r\n\r\n",
+        );
+        z.add("gg/test/profiler/Agent.class", &agent);
+        z.add("META-INF/profiler/curation.txt", list);
+        z.finish()
+    }
+
+    #[test]
+    fn minecraft_hedeflemeyen_profil_agent_bulgu_degil() {
+        let r = scan_jar_bytes("profiler.jar", &profiler_agent_jar(0), 0, "profiler.jar", false, None);
+        assert!(
+            r.findings.is_empty(),
+            "{:?}",
+            r.findings.iter().map(|f| &f.key).collect::<Vec<_>>()
+        );
+        assert!(
+            r.notes.iter().any(|n| n.contains("Minecraft'ı hiç hedeflemiyor")),
+            "{:?}",
+            r.notes
+        );
+        for v in [1u8, 2, 3] {
+            let r = scan_jar_bytes("agent.jar", &profiler_agent_jar(v), 0, "agent.jar", false, None);
+            assert!(
+                r.findings.iter().any(|f| f.key == "java_agent"),
+                "varyant {} bulgu vermeli: {:?}",
+                v,
+                r.findings.iter().map(|f| &f.key).collect::<Vec<_>>()
+            );
+        }
+    }
+
     #[test]
     fn gomulu_kutuphane_attach_kodu_kullanilmiyorsa_bulgu_degil() {
         let r = scan_jar_bytes("kube.jar", &shaded_attach_jar(false), 0, "kube.jar", false, None);
@@ -6381,6 +6672,77 @@ mod tests {
             r2.findings,
             r2.notes
         );
+    }
+
+    /// İstemci mixin'i: ClientPlayNetworkHandler'ın paket işleyicisine @Inject(cancellable).
+    /// `cancel`: işleyici gövdesi ci.cancel() çağırıyor mu.
+    fn knock_jar(target: &str, cancel: bool) -> Vec<u8> {
+        use crate::verify::testkit::{op, Av, Cb};
+        let cit = "org/spongepowered/asm/mixin/injection/callback/CallbackInfo";
+        let mut cb = Cb::default();
+        let cm = cb.mref(10, cit, "cancel", "()V");
+        let mx = cb.ann(
+            "Lorg/spongepowered/asm/mixin/Mixin;",
+            &[("value", Av::Arr(vec![Av::C("Lnet/minecraft/class_634;".into())]))],
+        );
+        let inj = cb.ann(
+            "Lorg/spongepowered/asm/mixin/injection/Inject;",
+            &[
+                ("method", Av::Arr(vec![Av::S(target.into())])),
+                ("cancellable", Av::Z(true)),
+            ],
+        );
+        let code = if cancel {
+            [vec![0x2c], op(0xb6, cm), vec![0xb1]].concat()
+        } else {
+            vec![0xb1]
+        };
+        let cls = cb.build_ex(
+            "com/kbtest/mixin/NetMixin",
+            "java/lang/Object",
+            &[mx],
+            &[(
+                "kbtest$onPacket",
+                "(Lnet/minecraft/class_2743;Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V",
+                2,
+                3,
+                code,
+                vec![inj],
+            )],
+        );
+        let mut z = ZipWriter::new();
+        z.add(
+            "fabric.mod.json",
+            br#"{"schemaVersion":1,"id":"kbtest","version":"1.0","name":"KB Test","environment":"client","mixins":["kbtest.mixins.json"]}"#,
+        );
+        z.add(
+            "kbtest.mixins.json",
+            br#"{"required":true,"package":"com.kbtest.mixin","client":["NetMixin"]}"#,
+        );
+        z.add("com/kbtest/mixin/NetMixin.class", &cls);
+        z.finish()
+    }
+
+    #[test]
+    fn geri_tepme_ve_patlama_ayri_ve_iptal_dogrulanir() {
+        let has = |r: &ScanResult, k: &str| r.findings.iter().any(|f| f.key == k);
+        // Gerçekten iptal eden: vuruş geri tepmesi / patlama ayrı bulgular.
+        let v = scan_jar_bytes("kb.jar", &knock_jar("method_11132", true), 0, "kb.jar", false, None);
+        assert!(
+            has(&v, "velocity") && !has(&v, "velocity_explosion"),
+            "{:?}",
+            v.findings
+        );
+        let e = scan_jar_bytes("kb.jar", &knock_jar("method_11124", true), 0, "kb.jar", false, None);
+        assert!(
+            has(&e, "velocity_explosion") && !has(&e, "velocity"),
+            "{:?}",
+            e.findings
+        );
+        // Yalnızca gözlem (iptal yok): bulgu yok, notta doğrulama.
+        let o = scan_jar_bytes("kb.jar", &knock_jar("method_11132", false), 0, "kb.jar", false, None);
+        assert!(!has(&o, "velocity"), "{:?}", o.findings);
+        assert!(o.notes.iter().any(|n| n.contains("yalnızca gözlem")), "{:?}", o.notes);
     }
 
     #[test]
