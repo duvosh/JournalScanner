@@ -6313,9 +6313,19 @@ mod tests {
         use crate::verify::testkit::{op, Cb};
         let vm = "com/sun/tools/attach/VirtualMachine";
         let mut a = Cb::default();
-        let at = a.mref(10, vm, "attach", "(Ljava/lang/String;)Lcom/sun/tools/attach/VirtualMachine;");
+        let at = a.mref(
+            10,
+            vm,
+            "attach",
+            "(Ljava/lang/String;)Lcom/sun/tools/attach/VirtualMachine;",
+        );
         let la = a.mref(10, vm, "loadAgent", "(Ljava/lang/String;)V");
-        let rd = a.mref(11, "java/lang/instrument/Instrumentation", "redefineClasses", "([Ljava/lang/instrument/ClassDefinition;)V");
+        let rd = a.mref(
+            11,
+            "java/lang/instrument/Instrumentation",
+            "redefineClasses",
+            "([Ljava/lang/instrument/ClassDefinition;)V",
+        );
         let s1 = a.string("1234");
         let s2 = a.string("agent.jar");
         let code = [
@@ -6342,7 +6352,11 @@ mod tests {
             mc.extend(op(0xb8, sa));
         }
         mc.push(0xb1);
-        let main = m.build("pie/kubetest/KubeTest", "java/lang/Object", &[("init", "()V", 0x0009, 1, mc)]);
+        let main = m.build(
+            "pie/kubetest/KubeTest",
+            "java/lang/Object",
+            &[("init", "()V", 0x0009, 1, mc)],
+        );
         let mut z = ZipWriter::new();
         z.add(
             "META-INF/mods.toml",
@@ -6361,7 +6375,12 @@ mod tests {
         assert!(r.notes.iter().any(|n| n.contains("HotSwapAgent")), "{:?}", r.notes);
         // Mod kendi kodundan çağırıyorsa yükleyici bulgusu korunur (güç kaybı yok).
         let r2 = scan_jar_bytes("kube.jar", &shaded_attach_jar(true), 0, "kube.jar", false, None);
-        assert!(r2.findings.iter().any(|f| f.key == "injector"), "{:?} {:?}", r2.findings, r2.notes);
+        assert!(
+            r2.findings.iter().any(|f| f.key == "injector"),
+            "{:?} {:?}",
+            r2.findings,
+            r2.notes
+        );
     }
 
     #[test]
