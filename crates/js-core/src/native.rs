@@ -10,6 +10,9 @@ use js_native::analysis::{Analysis, AnalyzeOpts, Verdict};
 pub struct NativeHit {
     /// 3 = KESİN HİLE, 1 = ŞÜPHELİ
     pub rank: i32,
+    /// Kimlik kanıtı: bilinen hile örneğiyle birebir aynı (SHA1), bilinen hile yükleyicisinin sürüm
+    /// bilgisi ya da bilinen hile ailesinin kod imzası / derleme izi. İmza doğrulaması bunu düşürmez.
+    pub proof: bool,
     pub label: String,
     pub explain: String,
     pub rows: StrList,
@@ -178,6 +181,7 @@ pub fn identity_hit(d: &[u8]) -> Option<NativeHit> {
         let rows = vec![format!("SHA1 {} = doğrulanmış hile örneği: {}", sha, n)];
         return Some(NativeHit {
             rank: 3,
+            proof: true,
             label: format!("Bilinen hile dosyası: {}", n),
             explain: "dosyanın SHA1 özeti doğrulanmış bir hile örneğiyle birebir aynı".to_string(),
             report: rows.clone(),
@@ -187,11 +191,44 @@ pub fn identity_hit(d: &[u8]) -> Option<NativeHit> {
     let (label, rows) = loader_identity(d)?;
     Some(NativeHit {
         rank: 3,
+        proof: true,
         explain: "dosyanın içindeki sürüm bilgisi bilinen bir hile yükleyiciye ait".to_string(),
         label,
         report: rows.clone(),
         rows,
     })
+}
+
+/// Dosya güvenilir bir yayıncının GEÇERLİ imzasını taşıyor mu (Authenticode ya da Windows katalog
+/// imzası; ör. Microsoft'un sistem DLL'leri katalogla imzalıdır). İmza dosya içeriğinin kriptografik
+/// özetini kapsar: dosyanın o yayıncının DEĞİŞTİRİLMEMİŞ dosyası olduğunun kanıtıdır. Dönen: imzalayan.
+/// Arşiv içi / bellek kaydı gibi gerçek bir dosya yolu olmayan etiketlerde `None`.
+#[cfg(windows)]
+pub fn trusted_signer(path: &str) -> Option<String> {
+    if path.is_empty() || path.contains('!') || path.contains(" > ") || !std::path::Path::new(path).is_file() {
+        return None;
+    }
+    let s = js_native::winutil::verify_signature(path);
+    (s.valid && s.trusted).then(|| {
+        if s.signer.is_empty() {
+            "güvenilir yayıncı".to_string()
+        } else {
+            s.signer
+        }
+    })
+}
+#[cfg(not(windows))]
+pub fn trusted_signer(_path: &str) -> Option<String> {
+    None
+}
+
+/// İmzası doğrulanan dosya için açıklama satırı.
+pub fn signed_note(signer: &str) -> String {
+    format!(
+        "Doğrulama: dosya '{}' tarafından imzalı ve imza GEÇERLİ (içerik değiştirilmemiş); bilinen hile kimliği \
+         yok — yapı analizinin işaretleri hile kanıtı sayılmadı",
+        signer
+    )
 }
 
 pub fn native_assess(d: &[u8]) -> Option<NativeHit> {
@@ -238,6 +275,7 @@ pub fn hit_of(a: &Analysis) -> Option<NativeHit> {
     let report = js_native::analyze::render_analysis(a);
     Some(NativeHit {
         rank,
+        proof: a.fam_w >= 100 || a.pdb_family,
         label,
         explain: a.vreason.clone(),
         rows,

@@ -464,8 +464,51 @@ pub fn analyze_buffer(d: &[u8], o: &AnalyzeOpts, a: &mut Analysis) {
     }
     build_cat_labels(a);
     build_sd(a);
+    corroborate_jvmti(a);
     crate::behave::assess(d, o, a);
     score(a);
+}
+
+/// JVMTI GetEnv sürüm sabiti (0x3001_0000 ...) TEK BAŞINA kanıt değildir: 32 bitlik bir sayı büyük
+/// programların kodunda tesadüfen geçer (ör. Windows sistem DLL'leri: wmp.dll, windows.storage.dll).
+/// GetEnv ancak JVM'den alınmış bir JavaVM göstericisiyle çağrılabilir; o gösterici yalnızca şunlarla
+/// elde edilir: jvm.dll içe aktarımı, JNI_GetCreatedJavaVMs / JNI_CreateJavaVM / AttachCurrentThread,
+/// JVM'in çağırdığı dışa aktarımlar (JNI_OnLoad, Agent_OnLoad / Agent_OnAttach, Java_ yerel metotları),
+/// gizlenmiş / şifreli JVM adları ya da adı karma (hash) ile çözülen içe aktarım + Minecraft / menü izi.
+/// Bunlardan hiçbiri yoksa sabit sayılmaz (JVM bağlantısı ve sınıf tanımlama kanıtı olmaz).
+pub fn corroborate_jvmti(a: &mut Analysis) {
+    if !a.jvmti_const {
+        return;
+    }
+    let jvm_text = |t: &str| {
+        let l = t.to_ascii_lowercase();
+        l.contains("jvm.dll")
+            || l.contains("jni_")
+            || l.contains("getcreatedjavavms")
+            || l.contains("attachcurrentthread")
+    };
+    let mc_hidden = a.decrypted.iter().any(|t| {
+        let l = t.trim_start_matches("()").trim_start_matches('L');
+        l.starts_with("net/minecraft/") || l.starts_with("com/mojang/")
+    });
+    let entry = a.pe.imp_dlls.contains("jvm.dll")
+        || crate::score::has_pat(a, "getcreatedjavavms")
+        || crate::score::has_pat(a, "attachcurrentthread")
+        || crate::score::has_pat(a, "jvm.dll")
+        || !a.cat_labels[C_JNI as usize].is_empty()
+        || a.pe.exps.iter().any(|e| {
+            e.starts_with("Java_") || e == "JNI_OnLoad" || e.starts_with("JNI_OnLoad_") || e.starts_with("Agent_On")
+        })
+        || a.hidden.iter().any(|h| jvm_text(&h.text))
+        || a.decrypted.iter().any(|t| jvm_text(t))
+        || mc_hidden
+        || a.mc_refs.len() >= 3
+        || !a.classes.is_empty()
+        || (a.peb_walk && a.fnv_hash && !a.cat_labels[C_IMGUI as usize].is_empty());
+    if !entry {
+        a.jvmti_const = false;
+        a.jvmti_ver = 0;
+    }
 }
 
 pub fn render_analysis(a: &Analysis) -> Vec<String> {
@@ -944,6 +987,30 @@ pub fn render_analysis(a: &Analysis) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jvmti_sabiti_tek_basina_kanit_degil() {
+        // Büyük sistem DLL'lerinde tesadüfen geçen sabit: JVM'e giriş yolu yoksa sayılmaz.
+        let mut a = Analysis::default();
+        a.jvmti_const = true;
+        a.jvmti_ver = 0x3001_0000;
+        a.peb_walk = true;
+        a.fnv_hash = true;
+        corroborate_jvmti(&mut a);
+        assert!(!a.jvmti_const);
+        // jvm.dll içe aktarımı (gerçek JVM bağlantısı) varsa sabit kalır.
+        let mut b = Analysis::default();
+        b.jvmti_const = true;
+        b.pe.imp_dlls.insert("jvm.dll".into());
+        corroborate_jvmti(&mut b);
+        assert!(b.jvmti_const);
+        // JVM'in çağırdığı dışa aktarım (Agent_OnAttach) da giriş yoludur.
+        let mut c = Analysis::default();
+        c.jvmti_const = true;
+        c.pe.exps.push("Agent_OnAttach".into());
+        corroborate_jvmti(&mut c);
+        assert!(c.jvmti_const);
+    }
 
     #[test]
     fn analyze_plain_text_hit() {

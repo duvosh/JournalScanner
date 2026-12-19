@@ -243,6 +243,9 @@ fn content_check_uncached(path: &str, sz: u64) -> CcOut {
             return None;
         }
         let h = crate::native::native_assess(&data)?;
+        if !h.proof && crate::native::trusted_signer(path).is_some() {
+            return None;
+        }
         return Some((h.rank, format!("yerel kod analizi: {}", h.label), h.rows));
     }
     let kind = crate::disk::sniff(&head);

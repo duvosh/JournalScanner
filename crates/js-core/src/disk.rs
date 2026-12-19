@@ -2431,8 +2431,16 @@ impl DiskScanner {
         let mut ev: StrList = Vec::new();
         if !pe_injector_check(data, &mut ex, &mut ev) {
             if let Some(h) = crate::native::native_assess(data) {
+                // Güvenilir yayıncının geçerli imzası (ör. Windows katalog imzalı sistem DLL'i) içeriğin
+                // değiştirilmediğini kanıtlar; bilinen hile kimliği yoksa bulgu verilmez.
+                if !h.proof && crate::native::trusted_signer(label).is_some() {
+                    return;
+                }
                 self.add_native(label, data, ext, h);
             }
+            return;
+        }
+        if crate::native::identity_hit(data).is_none() && crate::native::trusted_signer(label).is_some() {
             return;
         }
         let mut res = ScanResult {

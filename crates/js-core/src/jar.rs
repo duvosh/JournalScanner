@@ -6586,21 +6586,34 @@ fn scan_native_file_raw(path: &str, data: &[u8]) -> ScanResult {
     }
     let mut ex = String::new();
     let mut evd: StrList = Vec::new();
-    if pe_injector_check(data, &mut ex, &mut evd) {
-        let g: RowGroup = evd.iter().take(8).map(|e| rw("hint", "-", e)).collect();
-        add_finding(
-            &mut r,
-            "native_injector",
-            "Java'ya (Minecraft) kod enjekte eden yerel program",
-            "KESIN_HILE",
-            &ex,
-            g,
-            "dosya",
-        );
-    }
     let a = crate::native::analyze(data);
-    if let Some(h) = crate::native::hit_of(&a) {
-        r.findings.push(native_finding(&h, ""));
+    let hit = crate::native::hit_of(&a);
+    let inj = pe_injector_check(data, &mut ex, &mut evd);
+    // Güvenilir yayıncının geçerli imzası içeriğin değiştirilmediğini kanıtlar; bilinen hile kimliği
+    // (aile kod imzası / derleme izi) yoksa yapı analizinin işaretleri bulgu sayılmaz.
+    let signed = if (inj || hit.is_some()) && !hit.as_ref().is_some_and(|h| h.proof) {
+        crate::native::trusted_signer(path)
+    } else {
+        None
+    };
+    if let Some(sg) = &signed {
+        r.notes.push(crate::native::signed_note(sg));
+    } else {
+        if inj {
+            let g: RowGroup = evd.iter().take(8).map(|e| rw("hint", "-", e)).collect();
+            add_finding(
+                &mut r,
+                "native_injector",
+                "Java'ya (Minecraft) kod enjekte eden yerel program",
+                "KESIN_HILE",
+                &ex,
+                g,
+                "dosya",
+            );
+        }
+        if let Some(h) = hit {
+            r.findings.push(native_finding(&h, ""));
+        }
     }
     r.notes.extend(js_native::analyze::render_analysis(&a));
     let mut rank = 0;

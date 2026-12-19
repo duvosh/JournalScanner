@@ -271,7 +271,11 @@ pub fn decide(a: &mut Analysis) {
     } else if a.s >= 20 && a.s + a.t >= 100 {
         v = Verdict::Confirmed;
         why = format!("anlamsal kanıt (S={}) + yüksek teknik uyum (T={})", a.s, a.t);
-    } else if a.h > 0 && (a.strong_s || a.s >= 15 || a.t >= 40) {
+    } else if a.h > 0
+        && (a.strong_s
+            || a.s >= 15
+            || (a.t >= 40 && a.jvm_cap && (a.mc_refs.len() >= 3 || a.nb_level >= 2 || !a.classes.is_empty())))
+    {
         v = Verdict::Confirmed;
         why = format!(
             "gizlenme/yükleyici izi (H={}) + içerik kanıtı (S={}, T={})",
