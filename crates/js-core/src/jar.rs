@@ -655,6 +655,11 @@ struct Hook {
     mmethod: String,
     /// @Accessor / @Invoker: bildirildiği sınıf (kullanılıp kullanılmadığını doğrulamak için).
     decl: String,
+    /// Mixin metodunun tanımlayıcısı (aynı adlı aşırı yüklemeler ayrı tutulur).
+    mdesc: String,
+    /// Yalnızca gözlem: iptal edemeyen @Inject, hedef metodun SONUNDA (TAIL / RETURN) çalışıyor;
+    /// hedef metodun işleyişini değiştiremez.
+    observe: bool,
 }
 type Access = Hook;
 
@@ -880,6 +885,113 @@ fn apply_verification(ev: &mut ClassEv, data: &[u8]) {
         bodies.push(Arc::new(nb));
     }
     ev.bodies = bodies;
+}
+
+/// Doğrulama (gecikme telafisi / sunucu izni): geri tepme / patlama paketini iptal eden bir mixin işleyicisinde iptale
+/// giden HER yol, modun kendi yüklemlerinden geçiyorsa ve her yüklem modun YEREL TAHMİNİYLE birebir
+/// eşleşen sunucu paketini tanıyan bir tekrar ayıklayıcıysa (bkz. `verify::dedup_predicate`) iptal,
+/// itmeyi kaldırmaz: istemci itmeyi önceden kendisi uygulamış, sunucunun aynı itmeyi ikinci kez
+/// uygulaması engelleniyor. Herhangi bir @Inject(cancellable) işleyicisinde iptale giden her yol yalnızca
+/// sunucunun modun özel paketiyle açtığı özelliğe bağlıysa (bkz. `verify::server_gate`) değişiklik sunucu
+/// iznidir. Bu işleyiciler "sonucu değiştiren" kanca sayılmaz; not düşülür.
+fn apply_prediction_dedup(evp: &mut [EvP], classes: &[(String, Bytes)]) {
+    let kb: HashSet<&str> = MC_MEMBERS
+        .iter()
+        .filter(|m| m.key == "M_ON_VELOCITY" || m.key == "M_ON_EXPLOSION")
+        .flat_map(|m| m.inter.iter().chain(m.names.iter()).copied())
+        .collect();
+    let mut by: Option<HashMap<&str, &Bytes>> = None;
+    let mut s2c: Option<HashSet<String>> = None;
+    let all: Vec<(&str, &[u8])> = classes.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    for e in evp.iter_mut() {
+        // (metot, tanımlayıcı, geri tepme / patlama paketi mi)
+        let mut cands: Vec<(String, String, bool)> = Vec::new();
+        for h in &e.hooks {
+            if !h.ann.starts_with("@Inject(cancellable)") || h.mdesc.is_empty() {
+                continue;
+            }
+            let isk = kb.contains(h.name.as_str());
+            match cands.iter_mut().find(|c| c.0 == h.mmethod && c.1 == h.mdesc) {
+                Some(c) => c.2 |= isk,
+                None => cands.push((h.mmethod.clone(), h.mdesc.clone(), isk)),
+            }
+        }
+        if cands.is_empty() {
+            continue;
+        }
+        let by = by.get_or_insert_with(|| {
+            classes
+                .iter()
+                .filter_map(|(n, b)| n.strip_suffix(".class").map(|k| (k, b)))
+                .collect()
+        });
+        let Some(data) = by.get(e.name.as_str()) else { continue };
+        for (mn, md, isk) in cands {
+            let mut why: Vec<String> = Vec::new();
+            let mut how = "";
+            // 1) Gecikme telafisi: geri tepme / patlama paketinin yalnızca yerel tahminle eşleşen tekrarı.
+            if isk {
+                if let Some(gates) = crate::verify::cancel_gates(data, &mn, &md, true).filter(|g| !g.is_empty()) {
+                    let ok = gates.iter().all(|g| {
+                        by.get(g.0.as_str())
+                            .and_then(|od| crate::verify::dedup_predicate(od, &g.1, &g.2))
+                            .map(|w| why.push(w))
+                            .is_some()
+                    });
+                    if ok {
+                        how = "dedup";
+                    } else {
+                        why.clear();
+                    }
+                }
+            }
+            // 2) Sunucu izni: değişiklik yalnızca sunucunun özel paketiyle açtığı özellikte (ya da tek
+            //    oyunculu modda) çalışıyor.
+            if how.is_empty() {
+                if let Some(gates) = crate::verify::cancel_gates(data, &mn, &md, false).filter(|g| !g.is_empty()) {
+                    let s2c = s2c.get_or_insert_with(|| crate::verify::s2c_payload_types(&all));
+                    let ok = !s2c.is_empty()
+                        && gates.iter().all(|g| {
+                            by.get(g.0.as_str())
+                                .and_then(|od| crate::verify::server_gate(od, &g.1, &g.2, &all, s2c))
+                                .map(|w| why.push(w))
+                                .is_some()
+                        });
+                    if ok {
+                        how = "server";
+                    } else {
+                        why.clear();
+                    }
+                }
+            }
+            if how.is_empty() {
+                continue;
+            }
+            let Some(m) = Arc::get_mut(e) else { continue };
+            for h in m.hooks.iter_mut() {
+                if h.mmethod == mn && h.mdesc == md && h.ann.starts_with("@Inject(cancellable)") {
+                    h.ann = h.ann.replacen("@Inject(cancellable)", "@Inject", 1);
+                }
+            }
+            let cls = short_cls(&m.name);
+            m.vnotes.push(if how == "dedup" {
+                format!(
+                    "{}.{}: paketi yalnızca modun kendi yerel tahminiyle (gecikme telafisi) birebir eşleşen tekrarında \
+                     iptal ediyor — {} — geri tepme kaldırma değil",
+                    cls,
+                    mn,
+                    why.join("; ")
+                )
+            } else {
+                format!(
+                    "{}.{}: oyunun davranışını yalnızca SUNUCU İZİN VERİNCE değiştiriyor — {} — hile değil",
+                    cls,
+                    mn,
+                    why.join("; ")
+                )
+            });
+        }
+    }
 }
 
 /// Doğrulanan bulgu satırlarına, sınıfın okunmasıyla çıkan doğrulama açıklamasını ekler.
@@ -1280,6 +1392,8 @@ fn build_class_ev(entry: &str, data: &[u8], refmap: &Refmap) -> Result<EvP, Clas
                     ann: format!("@{}", short_t),
                     mmethod: mname.clone(),
                     decl: ev.name.clone(),
+                    mdesc: ma.mdesc.clone(),
+                    observe: false,
                 });
                 if short_t == "Accessor" && ma.mdesc.ends_with(")V") && !ma.mdesc.starts_with("()") {
                     ev.writes.push(WriteRec {
@@ -1301,21 +1415,67 @@ fn build_class_ev(entry: &str, data: &[u8], refmap: &Refmap) -> Result<EvP, Clas
                 ann: "@Overwrite".to_string(),
                 mmethod: mname.clone(),
                 decl: String::new(),
+                mdesc: ma.mdesc.clone(),
+                observe: false,
             });
             continue;
         }
+        // @At değerleri (HEAD / TAIL / RETURN / INVOKE ...)
+        let at_vals: Vec<String> = {
+            let mut v: Vec<String> = Vec::new();
+            match ma.a.get("at") {
+                Some(a) if a.k == AvKind::List => {
+                    for x in &a.list {
+                        if let Some(val) = x.get("value") {
+                            v.push(val.s.clone());
+                        }
+                    }
+                }
+                Some(a) if a.k == AvKind::Ann => {
+                    if let Some(val) = a.get("value") {
+                        v.push(val.s.clone());
+                    }
+                }
+                _ => {}
+            }
+            v
+        };
+        let mut observe_hook = false;
         if short_t == "Inject" {
+            let mut cancellable = false;
             if let Some(c) = ma.a.get("cancellable") {
                 if c.k == AvKind::Int && c.iv == 1 {
+                    cancellable = true;
                     // Doğrulama: metot gövdesi okunur; CallbackInfo üzerinde cancel / setReturnValue
                     // hiç çağrılmıyor ve CallbackInfo başka yere de verilmiyorsa bu enjeksiyon orijinal
                     // metodu iptal edemez / değiştiremez: yalnızca gözlemdir.
                     let fl = ci_flow.get_or_insert_with(|| crate::verify::analyze(data, &|_, _| false));
-                    let observe = fl.as_ref().is_some_and(|f| {
-                        f.methods
-                            .iter()
-                            .find(|m| m.name == *mname && m.desc == ma.mdesc)
-                            .is_some_and(|m| m.ok && m.has_ci && !m.ci_cancel && !m.ci_escape)
+                    let hm = fl
+                        .as_ref()
+                        .and_then(|f| f.methods.iter().find(|m| m.name == *mname && m.desc == ma.mdesc));
+                    let observe = hm.is_some_and(|m| m.ok && m.has_ci && !m.ci_cancel && !m.ci_escape);
+                    // Yansıtma: dönüş değeri, hedef metodun YEREL OYUNCU üzerinde çağrılmış kendi
+                    // (değiştirilmemiş) sonucuna eşitleniyor. Hedef nesne yerel oyuncunun kendisi
+                    // olsaydı bu sonsuz özyineleme olurdu: değişiklik yalnızca başka bir varlığa (ör. modun
+                    // gölge / tahmin oyuncusuna) oyuncunun gerçek değerini kopyalar.
+                    let targets: Vec<String> = mapped(&flat(ma.a.get("method")), rm, &mut ev.tokens)
+                        .iter()
+                        .filter_map(|v| {
+                            let mut o = None;
+                            let mut n = String::new();
+                            parse_member_string(v, &mut o, &mut n).then_some(n)
+                        })
+                        .collect();
+                    let mirror = hm.is_some_and(|m| {
+                        m.ok && m.has_ci
+                            && !m.ci_escape
+                            && !m.ci_plain_cancel
+                            && !m.ci_rets.is_empty()
+                            && m.ci_rets.iter().all(|r| {
+                                r.as_ref().is_some_and(|(n, b)| {
+                                    *b == crate::verify::Base::Local && targets.iter().any(|t| t == n)
+                                })
+                            })
                     });
                     if observe {
                         ev.vnotes.push(format!(
@@ -1324,10 +1484,32 @@ fn build_class_ev(entry: &str, data: &[u8], refmap: &Refmap) -> Result<EvP, Clas
                             short_cls(&ev.name),
                             mname
                         ));
+                    } else if mirror {
+                        ev.vnotes.push(format!(
+                            "{}.{}: dönüş değerini yalnızca aynı metodun YEREL OYUNCU üzerindeki kendi (değişmemiş) \
+                             sonucuyla dolduruyor ({}) — oyuncunun gerçek değerini başka bir varlığa (gölge / tahmin \
+                             nesnesi) yansıtıyor, fiziği değiştirmiyor",
+                            short_cls(&ev.name),
+                            mname,
+                            targets.iter().map(|t| readable_tok(t)).collect::<Vec<_>>().join(", ")
+                        ));
                     } else {
                         short_t = "Inject(cancellable)".to_string();
                     }
                 }
+            }
+            if short_t == "Inject"
+                && !at_vals.is_empty()
+                && at_vals.iter().all(|v| v == "TAIL" || v == "RETURN")
+                && (!cancellable
+                    || ci_flow.as_ref().and_then(|f| f.as_ref()).is_some_and(|f| {
+                        f.methods
+                            .iter()
+                            .find(|m| m.name == *mname && m.desc == ma.mdesc)
+                            .is_some_and(|m| m.ok && !m.ci_cancel && !m.ci_escape)
+                    }))
+            {
+                observe_hook = true;
             }
         }
         for v in mapped(&flat(ma.a.get("method")), rm, &mut ev.tokens) {
@@ -1340,6 +1522,8 @@ fn build_class_ev(entry: &str, data: &[u8], refmap: &Refmap) -> Result<EvP, Clas
                     ann: format!("@{}", short_t),
                     mmethod: mname.clone(),
                     decl: String::new(),
+                    mdesc: ma.mdesc.clone(),
+                    observe: observe_hook,
                 });
             }
         }
@@ -1366,6 +1550,8 @@ fn build_class_ev(entry: &str, data: &[u8], refmap: &Refmap) -> Result<EvP, Clas
                             ann: format!("@{} @At", short_t),
                             mmethod: mname.clone(),
                             decl: String::new(),
+                            mdesc: ma.mdesc.clone(),
+                            observe: false,
                         });
                     }
                 }
@@ -1381,6 +1567,8 @@ fn build_class_ev(entry: &str, data: &[u8], refmap: &Refmap) -> Result<EvP, Clas
                     ann: format!("@{}", short_t),
                     mmethod: mname.clone(),
                     decl: String::new(),
+                    mdesc: ma.mdesc.clone(),
+                    observe: observe_hook,
                 });
             }
         }
@@ -1530,6 +1718,9 @@ fn pick<'a, T>(
     best
 }
 
+/// "hook" türünün eylemin kendisine müdahale anlamına geldiği kavramlar (gözlemci kanca sayılmaz).
+const OBSERVE_NOT_INTERVENTION: &[&str] = &["M_START_FALL_FLYING", "M_CAN_GLIDE"];
+
 fn member_hit(ev: &ClassEv, concept: &str, kinds: &[&str], ctx: &Ctx) -> Option<Hit> {
     let idx = nm().mem(concept)?;
     let inter = &idx.inter;
@@ -1562,7 +1753,16 @@ fn member_hit(ev: &ClassEv, concept: &str, kinds: &[&str], ctx: &Ctx) -> Option<
         (x.owner.as_deref(), x.name.as_str())
     }
     if kinds_has(kinds, "hook") {
-        if let Some(h) = pick(&ev.hooks, hk, &ok, inter) {
+        // Eylemin kendisine müdahale anlamındaki kancalar: hedef metodun SONUNDA çalışan, iptal
+        // edemeyen gözlemci @Inject müdahale değildir.
+        let obs_free: Vec<Hook>;
+        let hooks: &[Hook] = if OBSERVE_NOT_INTERVENTION.contains(&concept) && ev.hooks.iter().any(|h| h.observe) {
+            obs_free = ev.hooks.iter().filter(|h| !h.observe).cloned().collect();
+            &obs_free
+        } else {
+            &ev.hooks
+        };
+        if let Some(h) = pick(hooks, hk, &ok, inter) {
             return hit(
                 "hook",
                 format!(
@@ -2152,8 +2352,9 @@ fn chain_ev(idx: &mut MethodIndex, cls: usize, bi: usize) -> EvP {
             continue;
         };
         let mname = &evs[cb.0].bodies[cb.1].name;
+        let mdesc = &evs[cb.0].bodies[cb.1].desc;
         for h in &evs[it].hooks {
-            if h.mmethod == *mname {
+            if h.mmethod == *mname && (h.mdesc.is_empty() || h.mdesc == *mdesc) {
                 ev.hooks.push(h.clone());
             }
         }
@@ -3839,8 +4040,63 @@ fn loader_checks(
     } else {
         join(&why, ", ")
     };
+
+    // Doğrulama: oyunun mod yükleyicisiyle yüklenen (mod listesinde görünen) bir mod, Attach API ile
+    // YALNIZCA KENDİ SÜRECİNE bağlanıyorsa (kendi süreç kimliği: RuntimeMXBean / ProcessHandle; ya da
+    // ByteBuddyAgent.install) bu dışarıdan enjeksiyon değildir: kod zaten oyunun içinde, mod olarak
+    // yüklenmiş. Başka Java süreçleri aranmıyorsa (VirtualMachine.list yok), Attach / Instrumentation
+    // sınıfları internetten veri almıyor / şifre çözmüyorsa ve mod kod gizlemiyorsa (karartma, bellekte
+    // sınıf tanımlama, şifreli içerik, gizli sınıf yok) yükleyici bulgusu verilmez.
+    let self_attach = is_mod && has_attach && !legit && {
+        let attach_cls: HashSet<&str> = rows_attach.iter().map(|r| r.0.as_str()).collect();
+        let loader_cls: HashSet<&str> = attach_cls
+            .iter()
+            .copied()
+            .chain(rows_instr.iter().map(|r| r.0.as_str()))
+            .collect();
+        let net_cls: HashSet<&str> = rows_net.iter().chain(rows_cip.iter()).map(|r| r.0.as_str()).collect();
+        let by: HashMap<&str, &&ClassEv> = evs.iter().map(|e| (e.name.as_str(), e)).collect();
+        let own_pid = |e: &ClassEv| {
+            e.calls.iter().any(|c| {
+                (c.owner == "java/lang/management/RuntimeMXBean" && c.name == "getName")
+                    || (c.owner == "java/lang/ProcessHandle" && (c.name == "current" || c.name == "pid"))
+            })
+        };
+        let all_self = rows_attach
+            .iter()
+            .all(|r| r.1.starts_with("ByteBuddyAgent.") || by.get(r.0.as_str()).is_some_and(|e| own_pid(e)));
+        let lists_vms = evs.iter().any(|e| {
+            e.calls
+                .iter()
+                .any(|c| c.owner.starts_with("com/sun/tools/attach/") && (c.name == "list" || c.name == "displayName"))
+                || e.refs.contains("com/sun/tools/attach/VirtualMachineDescriptor")
+                || (attach_cls.contains(e.name.as_str())
+                    && e.strings
+                        .iter()
+                        .any(|s| s == "list" || s == "displayName" || s == "listVirtualMachines"))
+        });
+        all_self
+            && !lists_vms
+            && !obf
+            && rows_cip.is_empty()
+            && rows_def.is_empty()
+            && hidden_classes.is_empty()
+            && loader_cls.is_disjoint(&net_cls)
+    };
+    if self_attach {
+        let mut cls: Vec<String> = rows_attach.iter().map(|r| short_cls(&r.0)).collect();
+        cls.dedup();
+        res.notes.push(format!(
+            "Doğrulama: {} Attach API ile yalnızca oyunun KENDİ sürecine bağlanıyor (kendi süreç kimliği; başka Java \
+             süreci aranmıyor). Bu dosya oyunun mod yükleyicisiyle yüklenen, mod listesinde görünen bir mod: \
+             dışarıdan enjeksiyon değil. Bağlanan / sınıf değiştiren kodda indirme, şifre çözme, bellekte sınıf \
+             tanımlama ya da kod gizleme yok — yükleyici bulgusu verilmedi",
+            cls.join(", ")
+        ));
+    }
     if has_attach
         && !legit
+        && !self_attach
         && (game || obf || (agent.ok && (!rows_net.is_empty() || !rows_cip.is_empty() || !rows_def.is_empty())))
     {
         let i2: RL = rows_instr.iter().take(2).cloned().collect();
@@ -5236,11 +5492,7 @@ pub fn scan_jar_bytes(
     disk_mode: bool,
     stop: Option<&StopFlag>,
 ) -> ScanResult {
-    let mut r = scan_jar_bytes_raw(display_name, data_in, depth, path_label, disk_mode, stop);
-    if depth == 0 {
-        crate::private::mark(&mut r);
-    }
-    r
+    scan_jar_bytes_raw(display_name, data_in, depth, path_label, disk_mode, stop)
 }
 
 fn scan_jar_bytes_raw(
@@ -5583,6 +5835,7 @@ fn scan_jar_bytes_raw(
             bad
         ));
     }
+    apply_prediction_dedup(&mut evp, &class_entries);
     let evs: Vec<&ClassEv> = evp.iter().map(|e| e.as_ref()).collect();
 
     let all_names: StrList = evs.iter().map(|e| e.name.clone()).collect();
@@ -6312,16 +6565,13 @@ pub fn scan_jar(path: &str) -> ScanResult {
         );
         res.hide.push("Uzantısı değiştirilmiş mod dosyası".to_string());
         weak_to_notes(&mut res);
-        crate::private::mark(&mut res);
     }
     res
 }
 
-/// Tek bir DLL / EXE dosyasının taranması (tam yerel analiz + Private sınıflandırması).
+/// Tek bir DLL / EXE dosyasının taranması (tam yerel analiz).
 pub fn scan_native_file(path: &str, data: &[u8]) -> ScanResult {
-    let mut r = scan_native_file_raw(path, data);
-    crate::private::mark(&mut r);
-    r
+    scan_native_file_raw(path, data)
 }
 
 fn scan_native_file_raw(path: &str, data: &[u8]) -> ScanResult {
@@ -6721,6 +6971,493 @@ mod tests {
         );
         z.add("com/kbtest/mixin/NetMixin.class", &cls);
         z.finish()
+    }
+
+    fn fabric_zip(id: &str, pkg: &str, mixins: &[&str], classes: &[(String, Vec<u8>)]) -> Vec<u8> {
+        let mut z = ZipWriter::new();
+        z.add(
+            "fabric.mod.json",
+            format!(
+                r#"{{"schemaVersion":1,"id":"{}","version":"1.0","name":"T","environment":"client","mixins":["{}.mixins.json"]}}"#,
+                id, id
+            )
+            .as_bytes(),
+        );
+        let ml: Vec<String> = mixins.iter().map(|m| format!("\"{}\"", m)).collect();
+        z.add(
+            &format!("{}.mixins.json", id),
+            format!(r#"{{"required":true,"package":"{}","client":[{}]}}"#, pkg, ml.join(",")).as_bytes(),
+        );
+        for (n, b) in classes {
+            z.add(n, b);
+        }
+        z.finish()
+    }
+
+    /// Patlama paketini iptal eden mixin; iptal bir yükleme bağlı. `dedup`: yüklem yerel tahmin kuyruğundaki
+    /// birebir eşleşen kaydı tüketiyor (gecikme telafisi); değilse düz bir aç / kapa ayarı (hile).
+    fn dedup_jar(dedup: bool) -> Vec<u8> {
+        use crate::verify::testkit::{op, Av, Cb};
+        let ci = "org/spongepowered/asm/mixin/injection/callback/CallbackInfo";
+        let mut m = Cb::default();
+        let pr = m.mref(10, "com/dt/Pred", "lr", "(Lnet/minecraft/class_2664;)Z");
+        let cm = m.mref(10, ci, "cancel", "()V");
+        let mx = m.ann(
+            "Lorg/spongepowered/asm/mixin/Mixin;",
+            &[("value", Av::Arr(vec![Av::C("Lnet/minecraft/class_634;".into())]))],
+        );
+        let inj = m.ann(
+            "Lorg/spongepowered/asm/mixin/injection/Inject;",
+            &[
+                ("method", Av::Arr(vec![Av::S("method_11124".into())])),
+                ("cancellable", Av::Z(true)),
+            ],
+        );
+        let code = [
+            vec![0x2b],
+            op(0xb8, pr),
+            op(0x99, 7),
+            vec![0x2c],
+            op(0xb6, cm),
+            vec![0xb1],
+        ]
+        .concat();
+        let mixin = m.build_ex(
+            "com/dt/mixin/NetMixin",
+            "java/lang/Object",
+            &[mx],
+            &[(
+                "dt$boom",
+                "(Lnet/minecraft/class_2664;Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V",
+                2,
+                3,
+                code,
+                vec![inj],
+            )],
+        );
+        let mut p = Cb::default();
+        let q = p.mref(9, "com/dt/Pred", "Q", "Ljava/util/ArrayDeque;");
+        let it = p.mref(10, "java/util/ArrayDeque", "iterator", "()Ljava/util/Iterator;");
+        let hn = p.mref(11, "java/util/Iterator", "hasNext", "()Z");
+        let nx = p.mref(11, "java/util/Iterator", "next", "()Ljava/lang/Object;");
+        let rm = p.mref(11, "java/util/Iterator", "remove", "()V");
+        let rad = p.mref(10, "net/minecraft/class_2664", "comp_4594", "()F");
+        let abs = p.mref(10, "java/lang/Math", "abs", "(F)F");
+        let c35 = p.float(3.5);
+        let eps = p.float(1e-4);
+        let add = p.mref(10, "java/util/ArrayDeque", "addLast", "(Ljava/lang/Object;)V");
+        let push = p.mref(
+            10,
+            "net/minecraft/class_746",
+            "method_45319",
+            "(Lnet/minecraft/class_243;)V",
+        );
+        let tog = p.mref(9, "com/dt/Pred", "ON", "Z");
+        let lr = if dedup {
+            [
+                op(0xb2, q),
+                op(0xb6, it),
+                vec![0x4c, 0x2b],
+                op(0xb9, hn),
+                vec![0x01, 0x00],
+                op(0x99, 36),
+                vec![0x2b],
+                op(0xb9, nx),
+                vec![0x01, 0x00, 0x57, 0x2a],
+                op(0xb6, rad),
+                op(0x13, c35),
+                vec![0x66],
+                op(0xb8, abs),
+                op(0x13, eps),
+                vec![0x96],
+                op(0x9d, (-31i16) as u16),
+                vec![0x2b],
+                op(0xb9, rm),
+                vec![0x01, 0x00, 0x04, 0xac, 0x03, 0xac],
+            ]
+            .concat()
+        } else {
+            [op(0xb2, tog), vec![0xac]].concat()
+        };
+        let pred = p.build(
+            "com/dt/Pred",
+            "java/lang/Object",
+            &[
+                ("lr", "(Lnet/minecraft/class_2664;)Z", 0x0009, 2, lr),
+                (
+                    "add",
+                    "(Lnet/minecraft/class_243;)V",
+                    0x0009,
+                    1,
+                    [op(0xb2, q), vec![0x2a], op(0xb6, add), vec![0xb1]].concat(),
+                ),
+                (
+                    "push",
+                    "(Lnet/minecraft/class_746;Lnet/minecraft/class_243;)V",
+                    0x0009,
+                    2,
+                    [vec![0x2a, 0x2b], op(0xb6, push), vec![0xb1]].concat(),
+                ),
+            ],
+        );
+        fabric_zip(
+            "dt",
+            "com.dt.mixin",
+            &["NetMixin"],
+            &[
+                ("com/dt/mixin/NetMixin.class".into(), mixin),
+                ("com/dt/Pred.class".into(), pred),
+            ],
+        )
+    }
+
+    #[test]
+    fn gecikme_telafisi_tekrar_ayiklama_geri_tepme_degil() {
+        let has = |r: &ScanResult, k: &str| r.findings.iter().any(|f| f.key == k);
+        let d = scan_jar_bytes("dt.jar", &dedup_jar(true), 0, "dt.jar", false, None);
+        assert!(!has(&d, "velocity_explosion"), "{:?}", d.findings);
+        assert!(d.notes.iter().any(|n| n.contains("gecikme telafisi")), "{:?}", d.notes);
+        let t = scan_jar_bytes("dt.jar", &dedup_jar(false), 0, "dt.jar", false, None);
+        assert!(
+            has(&t, "velocity_explosion"),
+            "aç / kapa ayarı bulgu vermeli: {:?}",
+            t.findings
+        );
+    }
+
+    /// Vuruş kutusu payını değiştiren mixin; değişiklik bir özellik kontrolüne bağlı. `sanctioned`: özellik
+    /// listesi yalnızca sunucunun gönderdiği özel paketle dolduruluyor; değilse tuşla açılabiliyor.
+    fn server_jar(sanctioned: bool) -> Vec<u8> {
+        use crate::verify::testkit::{op, Av, Cb};
+        let cir = "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable";
+        let mut m = Cb::default();
+        let feat = m.mref(9, "com/sg/Feat", "PICK", "Lcom/sg/Feat;");
+        let has = m.mref(10, "com/sg/Mod", "has", "(Lcom/sg/Feat;)Z");
+        let v = m.float(0.1);
+        let vo = m.mref(10, "java/lang/Float", "valueOf", "(F)Ljava/lang/Float;");
+        let sr = m.mref(10, cir, "setReturnValue", "(Ljava/lang/Object;)V");
+        let mx = m.ann(
+            "Lorg/spongepowered/asm/mixin/Mixin;",
+            &[("value", Av::Arr(vec![Av::C("Lnet/minecraft/class_1297;".into())]))],
+        );
+        let inj = m.ann(
+            "Lorg/spongepowered/asm/mixin/injection/Inject;",
+            &[
+                ("method", Av::Arr(vec![Av::S("method_5871".into())])),
+                ("cancellable", Av::Z(true)),
+            ],
+        );
+        let code = [
+            op(0xb2, feat),
+            op(0xb8, has),
+            op(0x99, 13),
+            vec![0x2b],
+            op(0x13, v),
+            op(0xb8, vo),
+            op(0xb6, sr),
+            vec![0xb1],
+        ]
+        .concat();
+        let mixin = m.build_ex(
+            "com/sg/mixin/EntMixin",
+            "java/lang/Object",
+            &[mx],
+            &[(
+                "sg$margin",
+                "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable;)V",
+                2,
+                2,
+                code,
+                vec![inj],
+            )],
+        );
+        let mut c = Cb::default();
+        let fs = c.mref(9, "com/sg/Mod", "FEATS", "Ljava/util/EnumSet;");
+        let ct = c.mref(10, "java/util/EnumSet", "contains", "(Ljava/lang/Object;)Z");
+        let reg = "net/fabricmc/fabric/api/networking/v1/PayloadTypeRegistry";
+        let s2c = c.mref(11, reg, "playS2C", &format!("()L{};", reg));
+        let pid = c.mref(9, "com/sg/FeatPayload", "ID", "Lnet/minecraft/class_8710$class_9154;");
+        let pcodec = c.mref(9, "com/sg/FeatPayload", "CODEC", "Lnet/minecraft/class_9139;");
+        let rg = c.mref(
+            11,
+            reg,
+            "register",
+            &format!(
+                "(Lnet/minecraft/class_8710$class_9154;Lnet/minecraft/class_9139;)L{};",
+                reg
+            ),
+        );
+        let pf = c.mref(10, "com/sg/FeatPayload", "features", "()Ljava/util/EnumSet;");
+        let aa = c.mref(10, "java/util/EnumSet", "addAll", "(Ljava/util/Collection;)Z");
+        let ad = c.mref(10, "java/util/EnumSet", "add", "(Ljava/lang/Object;)Z");
+        let pk = c.mref(9, "com/sg/Feat", "PICK", "Lcom/sg/Feat;");
+        let mut methods: Vec<(&str, &str, u16, u16, Vec<u8>)> = vec![
+            (
+                "has",
+                "(Lcom/sg/Feat;)Z",
+                0x0009,
+                1,
+                [op(0xb2, fs), vec![0x2a], op(0xb6, ct), vec![0xac]].concat(),
+            ),
+            (
+                "init",
+                "()V",
+                0x0009,
+                0,
+                [
+                    op(0xb8, s2c),
+                    op(0xb2, pid),
+                    op(0xb2, pcodec),
+                    op(0xb9, rg),
+                    vec![0x03, 0x00, 0x57, 0xb1],
+                ]
+                .concat(),
+            ),
+            (
+                "onFeatures",
+                "(Lcom/sg/FeatPayload;)V",
+                0x0009,
+                1,
+                [op(0xb2, fs), vec![0x2a], op(0xb6, pf), op(0xb6, aa), vec![0x57, 0xb1]].concat(),
+            ),
+        ];
+        if !sanctioned {
+            methods.push((
+                "onKey",
+                "()V",
+                0x0009,
+                0,
+                [op(0xb2, fs), op(0xb2, pk), op(0xb6, ad), vec![0x57, 0xb1]].concat(),
+            ));
+        }
+        let modc = c.build("com/sg/Mod", "java/lang/Object", &methods);
+        fabric_zip(
+            "sg",
+            "com.sg.mixin",
+            &["EntMixin"],
+            &[
+                ("com/sg/mixin/EntMixin.class".into(), mixin),
+                ("com/sg/Mod.class".into(), modc),
+            ],
+        )
+    }
+
+    #[test]
+    fn sunucu_izniyle_calisan_degisiklik_bulgu_degil() {
+        let has = |r: &ScanResult| r.findings.iter().any(|f| f.key == "hitboxes");
+        let a = scan_jar_bytes("sg.jar", &server_jar(true), 0, "sg.jar", false, None);
+        assert!(!has(&a), "{:?}", a.findings);
+        assert!(a.notes.iter().any(|n| n.contains("SUNUCU İZİN")), "{:?}", a.notes);
+        let b = scan_jar_bytes("sg.jar", &server_jar(false), 0, "sg.jar", false, None);
+        assert!(has(&b), "tuşla açılabilen değişiklik bulgu vermeli: {:?}", b.findings);
+    }
+
+    /// isClimbing sonucunu değiştiren mixin. `mirror`: dönüş = yerel oyuncunun kendi isClimbing sonucu.
+    fn climb_jar(mirror: bool) -> Vec<u8> {
+        use crate::verify::testkit::{op, Av, Cb};
+        let cir = "org/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable";
+        let mut m = Cb::default();
+        let gi = m.mref(
+            10,
+            "net/minecraft/class_310",
+            "method_1551",
+            "()Lnet/minecraft/class_310;",
+        );
+        let pl = m.mref(9, "net/minecraft/class_310", "field_1724", "Lnet/minecraft/class_746;");
+        let ic = m.mref(10, "net/minecraft/class_746", "method_6101", "()Z");
+        let bv = m.mref(10, "java/lang/Boolean", "valueOf", "(Z)Ljava/lang/Boolean;");
+        let sr = m.mref(10, cir, "setReturnValue", "(Ljava/lang/Object;)V");
+        let mx = m.ann(
+            "Lorg/spongepowered/asm/mixin/Mixin;",
+            &[("value", Av::Arr(vec![Av::C("Lnet/minecraft/class_1309;".into())]))],
+        );
+        let inj = m.ann(
+            "Lorg/spongepowered/asm/mixin/injection/Inject;",
+            &[
+                ("method", Av::Arr(vec![Av::S("method_6101".into())])),
+                ("cancellable", Av::Z(true)),
+            ],
+        );
+        let code = if mirror {
+            [
+                vec![0x2b],
+                op(0xb8, gi),
+                op(0xb4, pl),
+                op(0xb6, ic),
+                op(0xb8, bv),
+                op(0xb6, sr),
+                vec![0xb1],
+            ]
+            .concat()
+        } else {
+            [
+                op(0xb8, gi),
+                vec![0x57, 0x2b, 0x04],
+                op(0xb8, bv),
+                op(0xb6, sr),
+                vec![0xb1],
+            ]
+            .concat()
+        };
+        let mixin = m.build_ex(
+            "com/cl/mixin/LivingMixin",
+            "java/lang/Object",
+            &[mx],
+            &[(
+                "cl$climb",
+                "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfoReturnable;)V",
+                2,
+                2,
+                code,
+                vec![inj],
+            )],
+        );
+        fabric_zip(
+            "cl",
+            "com.cl.mixin",
+            &["LivingMixin"],
+            &[("com/cl/mixin/LivingMixin.class".into(), mixin)],
+        )
+    }
+
+    #[test]
+    fn yerel_oyuncu_degerini_yansitma_tirmanma_hilesi_degil() {
+        let has = |r: &ScanResult| r.findings.iter().any(|f| f.key == "better_climbing");
+        let a = scan_jar_bytes("cl.jar", &climb_jar(true), 0, "cl.jar", false, None);
+        assert!(!has(&a), "{:?}", a.findings);
+        assert!(a.notes.iter().any(|n| n.contains("yansıtıyor")), "{:?}", a.notes);
+        let b = scan_jar_bytes("cl.jar", &climb_jar(false), 0, "cl.jar", false, None);
+        assert!(
+            has(&b),
+            "sabit `true` dönen tırmanma değişikliği bulgu vermeli: {:?}",
+            b.findings
+        );
+    }
+
+    /// Elytra kalkışına kanca: `tail` ise metodun sonunda çalışan gözlemci; değilse başında.
+    fn glide_jar(tail: bool) -> Vec<u8> {
+        use crate::verify::testkit::{Av, Cb};
+        let mut m = Cb::default();
+        let mx = m.ann(
+            "Lorg/spongepowered/asm/mixin/Mixin;",
+            &[("value", Av::Arr(vec![Av::C("Lnet/minecraft/class_1657;".into())]))],
+        );
+        let inj = m.ann(
+            "Lorg/spongepowered/asm/mixin/injection/Inject;",
+            &[
+                ("method", Av::Arr(vec![Av::S("method_23669".into())])),
+                (
+                    "at",
+                    Av::Arr(vec![Av::Ann(
+                        "Lorg/spongepowered/asm/mixin/injection/At;".into(),
+                        vec![("value", Av::S(if tail { "TAIL" } else { "HEAD" }.into()))],
+                    )]),
+                ),
+            ],
+        );
+        let mixin = m.build_ex(
+            "com/gl/mixin/PlayerMixin",
+            "java/lang/Object",
+            &[mx],
+            &[(
+                "gl$glide",
+                "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V",
+                2,
+                2,
+                vec![0xb1],
+                vec![inj],
+            )],
+        );
+        fabric_zip(
+            "gl",
+            "com.gl.mixin",
+            &["PlayerMixin"],
+            &[("com/gl/mixin/PlayerMixin.class".into(), mixin)],
+        )
+    }
+
+    #[test]
+    fn kalkis_sonrasi_gozlemci_kanca_mudahale_degil() {
+        let has = |r: &ScanResult| r.findings.iter().any(|f| f.key == "elytra_takeoff");
+        let a = scan_jar_bytes("gl.jar", &glide_jar(true), 0, "gl.jar", false, None);
+        assert!(!has(&a), "{:?}", a.findings);
+        let b = scan_jar_bytes("gl.jar", &glide_jar(false), 0, "gl.jar", false, None);
+        assert!(has(&b), "kalkışın başına kanca bulgu vermeli: {:?}", b.findings);
+    }
+
+    /// Mod içinde Attach API ile bağlanma. `own`: yalnızca kendi süreç kimliğine; değilse Java süreçlerini
+    /// listeleyip (VirtualMachine.list) başka bir sürece.
+    fn attach_mod_jar(own: bool) -> Vec<u8> {
+        use crate::verify::testkit::{op, Cb};
+        let mut a = Cb::default();
+        let vm = "com/sun/tools/attach/VirtualMachine";
+        let mx = a.mref(
+            10,
+            "java/lang/management/ManagementFactory",
+            "getRuntimeMXBean",
+            "()Ljava/lang/management/RuntimeMXBean;",
+        );
+        let nm = a.mref(
+            11,
+            "java/lang/management/RuntimeMXBean",
+            "getName",
+            "()Ljava/lang/String;",
+        );
+        let at = a.mref(
+            10,
+            vm,
+            "attach",
+            "(Ljava/lang/String;)Lcom/sun/tools/attach/VirtualMachine;",
+        );
+        let la = a.mref(10, vm, "loadAgent", "(Ljava/lang/String;)V");
+        let rd = a.mref(
+            11,
+            "java/lang/instrument/Instrumentation",
+            "redefineClasses",
+            "([Ljava/lang/instrument/ClassDefinition;)V",
+        );
+        let jar = a.string("agent.jar");
+        let mc = a.string("net.minecraft.client.main.Main");
+        let mut code = [op(0x13, mc), vec![0x57]].concat();
+        if own {
+            code.extend([op(0xb8, mx), op(0xb9, nm), vec![0x01, 0x00]].concat());
+        } else {
+            let li = a.mref(10, vm, "list", "()Ljava/util/List;");
+            code.extend([op(0xb8, li), vec![0x57, 0x01]].concat());
+        }
+        code.extend(
+            [
+                op(0xb8, at),
+                op(0x13, jar),
+                op(0xb6, la),
+                vec![0x01, 0x01],
+                op(0xb9, rd),
+                vec![0x01, 0x00, 0xb1],
+            ]
+            .concat(),
+        );
+        let cls = a.build("com/at/Live", "java/lang/Object", &[("start", "()V", 0x0009, 2, code)]);
+        let mut z = ZipWriter::new();
+        z.add(
+            "fabric.mod.json",
+            br#"{"schemaVersion":1,"id":"live","version":"1.0","name":"Live","environment":"client","entrypoints":{"client":["com.at.Live"]}}"#,
+        );
+        z.add("com/at/Live.class", &cls);
+        z.finish()
+    }
+
+    #[test]
+    fn kendi_surecine_baglanan_mod_enjektor_degil() {
+        let has = |r: &ScanResult| r.findings.iter().any(|f| f.key == "injector");
+        let a = scan_jar_bytes("live.jar", &attach_mod_jar(true), 0, "live.jar", false, None);
+        assert!(!has(&a), "{:?}", a.findings);
+        assert!(a.notes.iter().any(|n| n.contains("KENDİ sürecine")), "{:?}", a.notes);
+        let b = scan_jar_bytes("live.jar", &attach_mod_jar(false), 0, "live.jar", false, None);
+        assert!(
+            has(&b),
+            "Java süreçlerini listeleyen bağlanma bulgu vermeli: {:?}",
+            b.findings
+        );
     }
 
     #[test]

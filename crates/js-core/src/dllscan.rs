@@ -528,7 +528,6 @@ pub fn scan_dll(
         let (links, notes) = crate::forensic::java_link_findings();
         merge_mem_classes(&mut r, links, notes);
     }
-    crate::private::mark_dll(&mut r);
     r.duration = now_epoch() - t0;
     if !r.have_tool {
         r.have_tool = true;

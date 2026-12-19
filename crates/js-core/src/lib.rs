@@ -27,7 +27,6 @@ pub mod native;
 pub mod ntfs;
 pub mod plain;
 pub mod prefetch;
-pub mod private;
 pub mod procs;
 pub mod regf;
 pub mod report;

@@ -32,6 +32,9 @@ pub enum Base {
     Prim,
     /// Mixin geri çağırma nesnesi (CallbackInfo / CallbackInfoReturnable) parametresi.
     Ci,
+    /// Sunucu tarafı oyuncu nesnesi (ServerPlayerEntity): istemci modunda yerel gölge / tahmin
+    /// sunucusunun ya da tek oyunculu sunucunun oyuncusu; istemcinin kendi oyuncusu değil.
+    Server,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -41,19 +44,42 @@ struct V {
     f: u32,
     /// long / double (2 yuva).
     w: bool,
+    /// Değer bir çağrının sonucuysa çağrı kaydı (`CiState::prov` sırası).
+    s: u32,
 }
 const NOF: u32 = u32::MAX;
 impl V {
     fn of(b: Base) -> V {
-        V { b, f: NOF, w: false }
+        V {
+            b,
+            f: NOF,
+            w: false,
+            s: NOF,
+        }
     }
     fn prim(w: bool) -> V {
         V {
             b: Base::Prim,
             f: NOF,
             w,
+            s: NOF,
         }
     }
+}
+
+/// Geri çağırma nesnesi (CallbackInfo) üzerindeki işlemler.
+#[derive(Default)]
+struct CiState {
+    /// cancel / setReturnValue çağrılıyor.
+    cancel: bool,
+    /// CallbackInfo başka yere veriliyor.
+    escape: bool,
+    /// Düz `cancel()` çağrısı var.
+    plain_cancel: bool,
+    /// Her setReturnValue çağrısına verilen değerin kaynağı: (çağrılan metot adı, alıcı).
+    rets: Vec<Option<(String, Base)>>,
+    /// Çağrı sonuçlarının kaydı.
+    prov: Vec<(String, Base)>,
 }
 
 /// Bir üyeye yapılan erişim noktası.
@@ -83,6 +109,11 @@ pub struct MethodInfo {
     pub ci_cancel: bool,
     /// CallbackInfo başka bir metoda / alana / diziye / lambdaya veriliyor (orada iptal edilebilir).
     pub ci_escape: bool,
+    /// Düz `cancel()` çağrısı var (setReturnValue dışında).
+    pub ci_plain_cancel: bool,
+    /// Her `setReturnValue` çağrısına verilen değerin kaynağı: (çağrılan metodun adı, alıcısı);
+    /// kaynak bilinmiyorsa `None`.
+    pub ci_rets: Vec<Option<(String, Base)>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -112,6 +143,12 @@ const CLIENT_TYPES: &[&str] = &[
     "net/minecraft/class_634",
     "net/minecraft/client/network/ClientPlayNetworkHandler",
     "net/minecraft/client/multiplayer/ClientPacketListener",
+];
+const SERVER_TYPES: &[&str] = &[
+    "net/minecraft/class_3222",
+    "net/minecraft/server/network/ServerPlayerEntity",
+    "net/minecraft/server/level/ServerPlayer",
+    "net/minecraft/entity/player/EntityPlayerMP",
 ];
 const CI_TYPES: &[&str] = &[
     "org/spongepowered/asm/mixin/injection/callback/CallbackInfo",
@@ -166,6 +203,8 @@ fn type_base(desc: &str) -> Option<Base> {
         Some(Base::Local)
     } else if CLIENT_TYPES.contains(&t) {
         Some(Base::Client)
+    } else if SERVER_TYPES.contains(&t) {
+        Some(Base::Server)
     } else {
         None
     }
@@ -205,6 +244,8 @@ enum Cp {
     Ref(u16, u16),
     Nat(u16, u16),
     Handle(u16),
+    /// float / double sabiti.
+    Real(f64),
     Wide,
     Other,
 }
@@ -285,11 +326,20 @@ struct RawMethod {
     desc: String,
     max_locals: usize,
     code: Option<(usize, usize)>,
+    /// İstisna yakalayıcılarının kod içi başlangıçları.
+    handlers: Vec<usize>,
 }
 
-/// Sınıfı okuyup akış analizini yapar. `want(sahip, ad)` yalnızca ilgilenilen üyelerin erişim
-/// noktalarını kaydettirir (hız). Biçim bozuksa `None`.
-pub fn analyze(data: &[u8], want: &dyn Fn(&str, &str) -> bool) -> Option<Flow> {
+/// Ayrıştırılmış sınıf: sabit havuzu, sınıf / üst sınıf adı, metotlar, yöntem tutamaçları.
+struct Parsed<'a> {
+    pool: Pool<'a>,
+    class: String,
+    super_: String,
+    raws: Vec<RawMethod>,
+    handles: HashSet<(String, String)>,
+}
+
+fn parse(data: &[u8]) -> Option<Parsed<'_>> {
     let mut r = R { d: data, p: 0 };
     if r.u4()? != 0xCAFE_BABE {
         return None;
@@ -306,13 +356,25 @@ pub fn analyze(data: &[u8], want: &dyn Fn(&str, &str) -> bool) -> Option<Flow> {
                 e[i] = Cp::Utf8(r.p as u32, l);
                 r.skip(l as usize)?;
             }
-            3 | 4 => {
+            3 => {
                 r.skip(4)?;
                 e[i] = Cp::Other;
             }
-            5 | 6 => {
+            4 => {
+                e[i] = Cp::Real(f32::from_bits(r.u4()?) as f64);
+            }
+            5 => {
                 r.skip(8)?;
                 e[i] = Cp::Other;
+                i += 1;
+                if i < n {
+                    e[i] = Cp::Wide;
+                }
+            }
+            6 => {
+                let hi = r.u4()? as u64;
+                let lo = r.u4()? as u64;
+                e[i] = Cp::Real(f64::from_bits((hi << 32) | lo));
                 i += 1;
                 if i < n {
                     e[i] = Cp::Wide;
@@ -347,19 +409,19 @@ pub fn analyze(data: &[u8], want: &dyn Fn(&str, &str) -> bool) -> Option<Flow> {
         i += 1;
     }
     let pool = Pool { d: data, e };
-    let mut flow = Flow::default();
+    let mut handles: HashSet<(String, String)> = HashSet::new();
     for x in pool.e.iter() {
         if let Cp::Handle(rf) = x {
             if let Some((o, nm, _)) = pool.member(*rf) {
-                flow.handles.insert((o, nm));
+                handles.insert((o, nm));
             }
         }
     }
     r.skip(2)?;
     let this_i = r.u2()?;
     let super_i = r.u2()?;
-    flow.class = pool.class(this_i);
-    flow.super_ = pool.class(super_i);
+    let class = pool.class(this_i);
+    let super_ = pool.class(super_i);
     let ni = r.u2()? as usize;
     r.skip(ni * 2)?;
     // alanlar
@@ -383,6 +445,7 @@ pub fn analyze(data: &[u8], want: &dyn Fn(&str, &str) -> bool) -> Option<Flow> {
         let na = r.u2()? as usize;
         let mut code = None;
         let mut max_locals = 0usize;
+        let mut handlers: Vec<usize> = Vec::new();
         for _ in 0..na {
             let an = pool.utf(r.u2()?);
             let l = r.u4()? as usize;
@@ -394,6 +457,16 @@ pub fn analyze(data: &[u8], want: &dyn Fn(&str, &str) -> bool) -> Option<Flow> {
                 let cl = c.u4()? as usize;
                 if c.p + cl <= data.len() {
                     code = Some((c.p, cl));
+                    // istisna tablosu: yakalayıcı başlangıçları (akış analizinde giriş noktası)
+                    let mut x = R { d: data, p: c.p + cl };
+                    if let Some(ne) = x.u2() {
+                        for _ in 0..ne {
+                            let (Some(_), Some(_), Some(h), Some(_)) = (x.u2(), x.u2(), x.u2(), x.u2()) else {
+                                break;
+                            };
+                            handlers.push(h as usize);
+                        }
+                    }
                 }
             }
             r.skip(l)?;
@@ -404,8 +477,34 @@ pub fn analyze(data: &[u8], want: &dyn Fn(&str, &str) -> bool) -> Option<Flow> {
             desc,
             max_locals,
             code,
+            handlers,
         });
     }
+    Some(Parsed {
+        pool,
+        class,
+        super_,
+        raws,
+        handles,
+    })
+}
+
+/// Sınıfı okuyup akış analizini yapar. `want(sahip, ad)` yalnızca ilgilenilen üyelerin erişim
+/// noktalarını kaydettirir (hız). Biçim bozuksa `None`.
+pub fn analyze(data: &[u8], want: &dyn Fn(&str, &str) -> bool) -> Option<Flow> {
+    let Parsed {
+        pool,
+        class,
+        super_,
+        raws,
+        handles,
+    } = parse(data)?;
+    let mut flow = Flow {
+        class,
+        super_,
+        handles,
+        ..Default::default()
+    };
     // Alan çözümü için iki tur: 1) bu sınıfın alanlarına yazılan değerlerin kaynağı,
     // 2) asıl tur (alan okumaları çözülmüş kaynakla).
     let mut fids: HashMap<String, u32> = HashMap::new();
@@ -432,7 +531,7 @@ pub fn analyze(data: &[u8], want: &dyn Fn(&str, &str) -> bool) -> Option<Flow> {
             };
             if let Some((s, l)) = m.code {
                 let st = m.access & 0x0008 != 0;
-                let mut ci = (false, false);
+                let mut ci = CiState::default();
                 let ok = interp(
                     &pool,
                     &data[s..s + l],
@@ -449,8 +548,10 @@ pub fn analyze(data: &[u8], want: &dyn Fn(&str, &str) -> bool) -> Option<Flow> {
                     &mut ci,
                 );
                 info.ok = ok;
-                info.ci_cancel = ci.0;
-                info.ci_escape = ci.1;
+                info.ci_cancel = ci.cancel;
+                info.ci_escape = ci.escape;
+                info.ci_plain_cancel = ci.plain_cancel;
+                info.ci_rets = ci.rets;
                 if !ok {
                     complete = false;
                 }
@@ -493,7 +594,7 @@ fn interp(
     fbase: &HashMap<u32, Base>,
     puts: &mut HashMap<u32, Vec<Base>>,
     sites: &mut Vec<Site>,
-    ci: &mut (bool, bool),
+    ci: &mut CiState,
 ) -> bool {
     let mut loc: Vec<V> = vec![V::of(Base::Other); max_locals.max(1) + 4];
     let mut li = 0usize;
@@ -511,7 +612,7 @@ fn interp(
         } else {
             Base::Prim
         });
-        loc[li] = V { b, f: NOF, w };
+        loc[li] = V { b, f: NOF, w, s: NOF };
         li += if w { 2 } else { 1 };
     }
     let resolve = |v: V| -> Base {
@@ -623,7 +724,7 @@ fn interp(
             }
             0x4f..=0x56 => {
                 if pop!().b == Base::Ci {
-                    ci.1 = true;
+                    ci.escape = true;
                 }
                 pop!();
                 pop!();
@@ -815,7 +916,7 @@ fn interp(
             }
             0xac..=0xb1 => {
                 if op == 0xb0 && st.last().is_some_and(|v| v.b == Base::Ci) {
-                    ci.1 = true;
+                    ci.escape = true;
                 }
                 st.clear();
                 dead = true;
@@ -843,11 +944,11 @@ fn interp(
                                 recv: Base::Other,
                             });
                         }
-                        st.push(V { b, f: NOF, w });
+                        st.push(V { b, f: NOF, w, s: NOF });
                     }
                     0xb3 => {
                         if pop!().b == Base::Ci {
-                            ci.1 = true;
+                            ci.escape = true;
                         }
                     }
                     0xb4 => {
@@ -867,6 +968,7 @@ fn interp(
                             b: type_base(&d).unwrap_or_else(|| derived(ob, &d)),
                             f: NOF,
                             w,
+                            s: NOF,
                         };
                         if o == this_class && obj.b == Base::This && type_base(&d).is_none() {
                             let k = fids.len() as u32;
@@ -877,7 +979,7 @@ fn interp(
                     _ => {
                         let val = pop!();
                         if val.b == Base::Ci {
-                            ci.1 = true;
+                            ci.escape = true;
                         }
                         let obj = pop!();
                         let ob = resolve(obj);
@@ -909,14 +1011,23 @@ fn interp(
                 };
                 len = if op == 0xb9 { 5 } else { 3 };
                 let (ps, ret) = split_desc(&d);
+                let mut args: Vec<V> = Vec::with_capacity(ps.len());
                 for _ in 0..ps.len() {
-                    if pop!().b == Base::Ci {
-                        ci.1 = true;
+                    let a = pop!();
+                    if a.b == Base::Ci {
+                        ci.escape = true;
                     }
+                    args.push(a);
                 }
                 let recv = if op == 0xb8 { V::of(Base::Other) } else { pop!() };
                 if recv.b == Base::Ci && (nm == "cancel" || nm == "setReturnValue") {
-                    ci.0 = true;
+                    ci.cancel = true;
+                    if nm == "cancel" {
+                        ci.plain_cancel = true;
+                    } else {
+                        let a = args.first().copied().unwrap_or(V::of(Base::Other));
+                        ci.rets.push(ci.prov.get(a.s as usize).cloned());
+                    }
                 }
                 let rb = resolve(recv);
                 if want(&o, &nm) {
@@ -933,11 +1044,19 @@ fn interp(
                     // Dönen değer: türü biliniyorsa o; değilse `derived` (oyuncu.getAbilities() → oyuncu,
                     // önizleme.getAbilities() → önizleme, başka her şey → bilinmeyen).
                     let b = type_base(&ret).unwrap_or_else(|| if op == 0xb8 { Base::Other } else { derived(rb, &ret) });
-                    st.push(if ret.starts_with('L') || ret.starts_with('[') {
+                    let mut v = if ret.starts_with('L') || ret.starts_with('[') {
                         V::of(b)
                     } else {
                         V::prim(is_wide(&ret))
-                    });
+                    };
+                    // Sonucun kaynağı: alıcılı çağrı (ad + alıcı); kutulama (Boolean.valueOf ...) kaynağı taşır.
+                    if op != 0xb8 && ci.prov.len() < 4096 {
+                        v.s = ci.prov.len() as u32;
+                        ci.prov.push((nm.clone(), rb));
+                    } else if op == 0xb8 && nm == "valueOf" && o.starts_with("java/lang/") && args.len() == 1 {
+                        v.s = args[0].s;
+                    }
+                    st.push(v);
                 }
             }
             0xba => {
@@ -948,7 +1067,7 @@ fn interp(
                 let (ps, ret) = split_desc(&d);
                 for _ in 0..ps.len() {
                     if pop!().b == Base::Ci {
-                        ci.1 = true;
+                        ci.escape = true;
                     }
                 }
                 if ret != "V" {
@@ -956,6 +1075,7 @@ fn interp(
                         b: Base::Other,
                         f: NOF,
                         w: is_wide(&ret),
+                        s: NOF,
                     });
                 }
                 len = 5;
@@ -994,6 +1114,7 @@ fn interp(
                     b: if v.b == Base::New { Base::New } else { b },
                     f: v.f,
                     w: false,
+                    s: v.s,
                 });
                 len = 3;
             }
@@ -1057,6 +1178,680 @@ fn interp(
     true
 }
 
+/// Komut uzunluğu (tableswitch / lookupswitch / wide dahil). Bozuksa `None`.
+fn insn_len(code: &[u8], p: usize) -> Option<usize> {
+    let op = *code.get(p)?;
+    let be = |k: usize| -> Option<i32> { code.get(k..k + 4).map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]])) };
+    Some(match op {
+        0x10 | 0x12 | 0x15..=0x19 | 0x36..=0x3a | 0xa9 | 0xbc => 2,
+        0x11 | 0x13 | 0x14 | 0x84 | 0x99..=0xa8 | 0xb2..=0xb8 | 0xbb | 0xbd | 0xc0 | 0xc1 | 0xc6 | 0xc7 => 3,
+        0xc5 => 4,
+        0xb9 | 0xba | 0xc8 | 0xc9 => 5,
+        0xc4 => {
+            if *code.get(p + 1)? == 0x84 {
+                6
+            } else {
+                4
+            }
+        }
+        0xaa => {
+            let q = p + 1 + (4 - ((p + 1) % 4)) % 4;
+            let (lo, hi) = (be(q + 4)?, be(q + 8)?);
+            if hi < lo || (hi as i64 - lo as i64) > 65535 {
+                return None;
+            }
+            q + 12 + (hi - lo + 1) as usize * 4 - p
+        }
+        0xab => {
+            let q = p + 1 + (4 - ((p + 1) % 4)) % 4;
+            let np = be(q + 4)?;
+            if !(0..=65535).contains(&np) {
+                return None;
+            }
+            q + 8 + np as usize * 8 - p
+        }
+        0xcb..=0xfd => return None,
+        _ => 1,
+    })
+}
+
+/// Komut dizisi: (konum, işlem kodu, uzunluk).
+fn decode(code: &[u8]) -> Option<Vec<(usize, u8, usize)>> {
+    let mut out = Vec::new();
+    let mut p = 0usize;
+    while p < code.len() {
+        let l = insn_len(code, p)?;
+        out.push((p, code[p], l));
+        p += l;
+    }
+    (p == code.len()).then_some(out)
+}
+
+/// Komutun ardılları (konum). `None`: jsr / ret (desteklenmez).
+fn succs(code: &[u8], p: usize, op: u8, len: usize) -> Option<Vec<usize>> {
+    let r16 = |p: usize| -> i64 { p as i64 + i16::from_be_bytes([code[p + 1], code[p + 2]]) as i64 };
+    let be = |k: usize| -> Option<i32> { code.get(k..k + 4).map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]])) };
+    let ok = |t: i64| -> Option<usize> { (t >= 0 && (t as usize) < code.len()).then_some(t as usize) };
+    Some(match op {
+        0x99..=0xa6 | 0xc6 | 0xc7 => vec![p + len, ok(r16(p))?],
+        0xa7 => vec![ok(r16(p))?],
+        0xc8 => vec![ok(p as i64 + be(p + 1)? as i64)?],
+        0xa8 | 0xa9 | 0xc9 => return None,
+        0xaa | 0xab => {
+            let q = p + 1 + (4 - ((p + 1) % 4)) % 4;
+            let mut v = vec![ok(p as i64 + be(q)? as i64)?];
+            if op == 0xaa {
+                let (lo, hi) = (be(q + 4)?, be(q + 8)?);
+                for j in 0..(hi - lo + 1) as usize {
+                    v.push(ok(p as i64 + be(q + 12 + j * 4)? as i64)?);
+                }
+            } else {
+                for j in 0..be(q + 4)? as usize {
+                    v.push(ok(p as i64 + be(q + 8 + j * 8 + 4)? as i64)?);
+                }
+            }
+            v
+        }
+        0xac..=0xb1 | 0xbf => Vec::new(),
+        _ => vec![p + len],
+    })
+}
+
+/// Oyuna / mod yükleyicisine / JDK'ya ait olmayan (modun kendi) sınıfı mı.
+fn own_class(o: &str) -> bool {
+    !(o.is_empty()
+        || o.starts_with('[')
+        || o.starts_with("java/")
+        || o.starts_with("javax/")
+        || o.starts_with("jdk/")
+        || o.starts_with("sun/")
+        || o.starts_with("net/minecraft/")
+        || o.starts_with("com/mojang/")
+        || o.starts_with("org/spongepowered/")
+        || o.starts_with("net/fabricmc/")
+        || o.starts_with("com/llamalad7/"))
+}
+
+/// Mixin işleyicisinde geri çağırma iptalinin (cancel / setReturnValue) hangi koşula bağlı olduğu.
+///
+/// İşleyicinin kontrol akışı çıkarılır; iptale giden HER yol, işleyicinin paket (nesne) parametresini
+/// alan, modun kendi sınıfındaki bir `boolean` yüklemin (predicate) `true` sonucundan geçiyorsa bu
+/// yüklemler döner: (sahip, ad, tanımlayıcı). Koşulsuz ya da başka bir koşula bağlı bir iptal noktası
+/// varsa, akış çıkarılamazsa ya da iptal yoksa `None`.
+pub fn cancel_gates(data: &[u8], mname: &str, mdesc: &str, need_pkt: bool) -> Option<Vec<(String, String, String)>> {
+    let pr = parse(data)?;
+    let m = pr.raws.iter().find(|m| m.name == mname && m.desc == mdesc)?;
+    let (cs, cl) = m.code?;
+    let code = &data[cs..cs + cl];
+    let ins = decode(code)?;
+    let at: HashMap<usize, usize> = ins.iter().enumerate().map(|(i, x)| (x.0, i)).collect();
+    let (params, _) = split_desc(mdesc);
+    let pkt: Vec<&str> = params
+        .iter()
+        .filter(|t| t.starts_with('L') && type_base(t) != Some(Base::Ci))
+        .map(|t| t.as_str())
+        .collect();
+    if need_pkt && pkt.is_empty() {
+        return None;
+    }
+    let mut preds: Vec<(String, String, String)> = Vec::new();
+    // dallanma komutu sırası -> (yüklem sırası, doğru ardıl konumu)
+    let mut gate_at: HashMap<usize, (usize, usize)> = HashMap::new();
+    for (i, &(p, op, _)) in ins.iter().enumerate() {
+        if !matches!(op, 0xb6 | 0xb8 | 0xb9) {
+            continue;
+        }
+        let Some((o, n, d)) = pr.pool.member(u16::from_be_bytes([code[p + 1], code[p + 2]])) else {
+            continue;
+        };
+        let (ps, ret) = split_desc(&d);
+        if ret != "Z" || !own_class(&o) || (need_pkt && !ps.iter().any(|t| pkt.contains(&t.as_str()))) {
+            continue;
+        }
+        let Some(&(bp, bop, bl)) = ins.get(i + 1) else { continue };
+        if bop != 0x99 && bop != 0x9a {
+            continue;
+        }
+        let tgt = (bp as i64 + i16::from_be_bytes([code[bp + 1], code[bp + 2]]) as i64) as usize;
+        let tru = if bop == 0x99 { bp + bl } else { tgt };
+        let k = match preds.iter().position(|x| x.0 == o && x.1 == n && x.2 == d) {
+            Some(k) => k,
+            None => {
+                preds.push((o, n, d));
+                preds.len() - 1
+            }
+        };
+        gate_at.insert(i + 1, (k, tru));
+    }
+    // Akış: her komutta (iptal koşullu mu, geçilen yüklemler). Birleşimde: koşullu = hepsi koşullu.
+    type Fact = (bool, u64);
+    let mut fact: Vec<Option<Fact>> = vec![None; ins.len()];
+    let mut work: Vec<usize> = Vec::new();
+    let put = |idx: usize, f: Fact, fact: &mut [Option<Fact>], work: &mut Vec<usize>| {
+        let nf = match fact[idx] {
+            None => f,
+            Some(o) => (o.0 && f.0, o.1 | f.1),
+        };
+        if fact[idx] != Some(nf) {
+            fact[idx] = Some(nf);
+            work.push(idx);
+        }
+    };
+    put(0, (false, 0), &mut fact, &mut work);
+    for h in &m.handlers {
+        if let Some(&i) = at.get(h) {
+            put(i, (false, 0), &mut fact, &mut work);
+        }
+    }
+    let mut steps = 0usize;
+    while let Some(i) = work.pop() {
+        steps += 1;
+        if steps > 200_000 || preds.len() > 63 {
+            return None;
+        }
+        let Some(f) = fact[i] else { continue };
+        let (p, op, l) = ins[i];
+        let ss = succs(code, p, op, l)?;
+        for sp in ss {
+            let &j = at.get(&sp)?;
+            let nf = match gate_at.get(&i) {
+                Some(&(k, tru)) if sp == tru => (true, f.1 | (1u64 << k)),
+                _ => f,
+            };
+            put(j, nf, &mut fact, &mut work);
+        }
+    }
+    let mut used: u64 = 0;
+    let mut any = false;
+    for (i, &(p, op, _)) in ins.iter().enumerate() {
+        if !matches!(op, 0xb6 | 0xb9) {
+            continue;
+        }
+        let Some((o, n, _)) = pr.pool.member(u16::from_be_bytes([code[p + 1], code[p + 2]])) else {
+            continue;
+        };
+        if !CI_TYPES.contains(&o.as_str()) || (n != "cancel" && n != "setReturnValue") {
+            continue;
+        }
+        let Some(f) = fact[i] else { continue };
+        if !f.0 {
+            return None;
+        }
+        any = true;
+        used |= f.1;
+    }
+    if !any {
+        return None;
+    }
+    Some(
+        preds
+            .into_iter()
+            .enumerate()
+            .filter(|(k, _)| used & (1u64 << k) != 0)
+            .map(|(_, x)| x)
+            .collect(),
+    )
+}
+
+/// Oyuncuya hız / itme uygulayan metotlar.
+const VELOCITY_SETTERS: &[&str] = &[
+    "method_18799",
+    "method_18800",
+    "method_45319",
+    "method_5762",
+    "setVelocity",
+    "addVelocity",
+    "setDeltaMovement",
+    "addDeltaMovement",
+    "push",
+];
+
+/// Yüklem, modun YEREL TAHMİNİYLE birebir eşleşen sunucu paketini tanıyan bir tekrar ayıklayıcı mı
+/// (gecikme telafisi: istemci olayı kendisi önceden uygular, sunucunun aynı olayı tekrar uygulamasını
+/// engeller). Hepsi gerekir:
+/// 1. `true` dönüşlerinin her biri, kuyruktaki bir kaydı tüketmenin (Iterator.remove ya da kayda
+///    `true` bayrağı yazma) hemen ardından; başka türlü `true` dönülmüyor.
+/// 2. Yüklem bir koleksiyon alanını dolaşıyor ve aynı sınıf bu alana başka bir metotta kayıt ekliyor.
+/// 3. Paket değeri bir sabitle / kayıtla çok küçük toleransla (≤ 0.001) eşitlik karşılaştırması yapılıyor.
+/// 4. Aynı sınıf itmeyi yerel oyuncuya KENDİSİ uyguluyor (setVelocity / addVelocity).
+///
+/// Sağlanırsa kısa gerekçe döner.
+pub fn dedup_predicate(data: &[u8], name: &str, desc: &str) -> Option<String> {
+    let pr = parse(data)?;
+    let m = pr.raws.iter().find(|m| m.name == name && m.desc == desc)?;
+    let (cs, cl) = m.code?;
+    let code = &data[cs..cs + cl];
+    let ins = decode(code)?;
+    let mref = |p: usize| pr.pool.member(u16::from_be_bytes([code[p + 1], code[p + 2]]));
+    // dallanma hedefleri
+    let mut targets: HashSet<usize> = m.handlers.iter().copied().collect();
+    for &(p, op, l) in &ins {
+        if matches!(op, 0x99..=0xa7 | 0xc6 | 0xc7 | 0xc8 | 0xaa | 0xab) {
+            for t in succs(code, p, op, l)? {
+                if t != p + l || op == 0xa7 || op == 0xc8 {
+                    targets.insert(t);
+                }
+            }
+        }
+    }
+    // 1) true dönüşleri yalnızca tüketmenin ardından
+    let mut trues = 0;
+    for (k, &(p, op, _)) in ins.iter().enumerate() {
+        if op != 0xac {
+            continue;
+        }
+        if targets.contains(&p) || k == 0 {
+            return None;
+        }
+        let (pp, pop, _) = ins[k - 1];
+        if pop == 0x03 {
+            continue;
+        }
+        if pop != 0x04 || targets.contains(&pp) || k < 2 {
+            return None;
+        }
+        let (bp, bop, _) = ins[k - 2];
+        let consumed = match bop {
+            0xb6 | 0xb9 => mref(bp).is_some_and(|(o, n, d)| o == "java/util/Iterator" && n == "remove" && d == "()V"),
+            0xb5 => mref(bp).is_some_and(|(_, _, d)| d == "Z") && k >= 3 && ins[k - 3].1 == 0x04,
+            _ => false,
+        };
+        if !consumed {
+            return None;
+        }
+        trues += 1;
+    }
+    if trues == 0 {
+        return None;
+    }
+    // 2) koleksiyon alanı dolaşılıyor
+    let mut coll: Option<(String, String)> = None;
+    for (k, &(p, op, _)) in ins.iter().enumerate() {
+        if op != 0xb2 && op != 0xb4 {
+            continue;
+        }
+        let Some((o, n, d)) = mref(p) else { continue };
+        if !d.starts_with("Ljava/util/") {
+            continue;
+        }
+        if let Some(&(np, nop, _)) = ins.get(k + 1) {
+            if matches!(nop, 0xb6 | 0xb9)
+                && mref(np).is_some_and(|(io, inm, _)| io.starts_with("java/util/") && inm == "iterator")
+            {
+                coll = Some((o, n));
+                break;
+            }
+        }
+    }
+    let coll = coll?;
+    // 3) küçük toleranslı eşitlik karşılaştırması
+    let mut eps = false;
+    for w in ins.windows(2) {
+        let (p, op, _) = w[0];
+        if !matches!(w[1].1, 0x95..=0x98) {
+            continue;
+        }
+        let idx = match op {
+            0x12 => code[p + 1] as u16,
+            0x13 | 0x14 => u16::from_be_bytes([code[p + 1], code[p + 2]]),
+            _ => continue,
+        };
+        if let Some(Cp::Real(c)) = pr.pool.e.get(idx as usize) {
+            if *c > 0.0 && *c <= 1e-3 {
+                eps = true;
+            }
+        }
+    }
+    if !eps {
+        return None;
+    }
+    // 2b) aynı alana başka metotta kayıt ekleniyor; 4) itme yerel oyuncuya uygulanıyor
+    let mut adds = false;
+    let mut applies = false;
+    for om in &pr.raws {
+        let Some((s2, l2)) = om.code else { continue };
+        let c2 = &data[s2..s2 + l2];
+        let Some(i2) = decode(c2) else { continue };
+        let mr2 = |p: usize| pr.pool.member(u16::from_be_bytes([c2[p + 1], c2[p + 2]]));
+        let other = !(om.name == name && om.desc == desc);
+        for (k, &(p, op, _)) in i2.iter().enumerate() {
+            if other && (op == 0xb2 || op == 0xb4) && mr2(p).is_some_and(|(o, n, _)| o == coll.0 && n == coll.1) {
+                for &(q, qop, _) in i2.iter().skip(k + 1).take(16) {
+                    if matches!(qop, 0xb6 | 0xb9)
+                        && mr2(q).is_some_and(|(o, n, _)| {
+                            o.starts_with("java/util/")
+                                && matches!(
+                                    n.as_str(),
+                                    "add" | "addLast" | "addFirst" | "offer" | "offerLast" | "offerFirst" | "push"
+                                )
+                        })
+                    {
+                        adds = true;
+                    }
+                }
+            }
+            if matches!(op, 0xb6 | 0xb9)
+                && mr2(p).is_some_and(|(o, n, _)| {
+                    LOCAL_TYPES.contains(&o.as_str()) && VELOCITY_SETTERS.contains(&n.as_str())
+                })
+            {
+                applies = true;
+            }
+        }
+    }
+    (adds && applies).then(|| {
+        format!(
+            "{}.{}: sunucu paketini yalnızca modun yerel tahmin kuyruğundaki ({}) birebir eşleşen kaydı tüketerek \
+             tanıyor; itmeyi oyuncuya modun kendisi uyguluyor",
+            pr.class.rsplit('/').next().unwrap_or(&pr.class),
+            name,
+            coll.1
+        )
+    })
+}
+
+/// Tek oyunculu (yerel sunucu) olup olmadığını soran MinecraftClient metotları.
+const SP_CHECKS: &[&str] = &[
+    "method_1542",
+    "method_1496",
+    "method_47392",
+    "isInSingleplayer",
+    "isIntegratedServerRunning",
+    "isConnectedToLocalServer",
+    "isLocalServer",
+    "hasSingleplayerServer",
+    "isSingleplayer",
+];
+
+/// Koleksiyondan yalnızca okuyan / azaltan işlemler.
+const COLL_READ: &[&str] = &[
+    "contains",
+    "containsKey",
+    "containsAll",
+    "isEmpty",
+    "size",
+    "iterator",
+    "stream",
+    "forEach",
+    "get",
+    "getOrDefault",
+    "toString",
+    "hashCode",
+    "equals",
+    "clear",
+    "remove",
+    "removeAll",
+    "retainAll",
+    "removeIf",
+    "toArray",
+    "copyOf",
+];
+
+/// Ayrıştırılmış sınıflar üzerinde komut gezinme yardımcıları.
+/// Çözülmüş komut dizisi: (konum, işlem kodu, uzunluk).
+type Insns = Vec<(usize, u8, usize)>;
+
+fn methods_of<'a>(pr: &'a Parsed<'a>, data: &'a [u8]) -> Vec<(&'a RawMethod, &'a [u8], Insns)> {
+    let mut out = Vec::new();
+    for m in &pr.raws {
+        let Some((s, l)) = m.code else { continue };
+        let code = &data[s..s + l];
+        if let Some(ins) = decode(code) {
+            out.push((m, code, ins));
+        }
+    }
+    out
+}
+
+/// Modun kayıt ettiği SUNUCUDAN İSTEMCİYE özel paket (payload) türleri: PayloadTypeRegistry.playS2C() /
+/// configurationS2C() kaydı ya da ClientPlayNetworking / ClientConfigurationNetworking alıcısı.
+pub fn s2c_payload_types(classes: &[(&str, &[u8])]) -> HashSet<String> {
+    let mut out: HashSet<String> = HashSet::new();
+    for (_, data) in classes {
+        if memchr::memmem::find(data, b"PayloadTypeRegistry").is_none()
+            && memchr::memmem::find(data, b"registerGlobalReceiver").is_none()
+        {
+            continue;
+        }
+        let Some(pr) = parse(data) else { continue };
+        for (_, code, ins) in methods_of(&pr, data) {
+            let mr = |p: usize| pr.pool.member(u16::from_be_bytes([code[p + 1], code[p + 2]]));
+            for (k, &(p, op, _)) in ins.iter().enumerate() {
+                if !matches!(op, 0xb6 | 0xb8 | 0xb9) {
+                    continue;
+                }
+                let Some((o, n, d)) = mr(p) else { continue };
+                let s2c_reg = o.ends_with("/PayloadTypeRegistry") && (n == "playS2C" || n == "configurationS2C");
+                let recv = (o.ends_with("/ClientPlayNetworking") || o.ends_with("/ClientConfigurationNetworking"))
+                    && n == "registerGlobalReceiver";
+                if s2c_reg {
+                    for &(q, qop, _) in ins.iter().skip(k + 1).take(4) {
+                        if qop == 0xb2 {
+                            if let Some((fo, _, _)) = mr(q) {
+                                if own_class(&fo) {
+                                    out.insert(fo);
+                                }
+                            }
+                        }
+                    }
+                }
+                if recv {
+                    for &(q, qop, _) in ins.iter().take(k).rev().take(4) {
+                        if qop == 0xb2 {
+                            if let Some((fo, _, _)) = mr(q) {
+                                if own_class(&fo) {
+                                    out.insert(fo);
+                                }
+                            }
+                        }
+                    }
+                    // Eski API: ham bayt arabelleği (PacketByteBuf) ile alıcı.
+                    if d.contains("Lnet/minecraft/class_2960;")
+                        || d.contains("Lnet/minecraft/util/Identifier;")
+                        || d.contains("Lnet/minecraft/resources/ResourceLocation;")
+                    {
+                        for t in [
+                            "net/minecraft/class_2540",
+                            "net/minecraft/network/PacketByteBuf",
+                            "net/minecraft/network/FriendlyByteBuf",
+                        ] {
+                            out.insert(t.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Yüklem SUNUCU İZNİNE bağlı mı: çok oyunculu oyunda yalnızca sunucunun gönderdiği özel paketle
+/// doldurulan bir koleksiyonda (ör. sunucunun açtığı özellikler) üyelik varsa `true` dönüyor; tek
+/// oyunculu modda (yerel sunucu) kullanıcı ayarı da olabilir. Hepsi gerekir:
+/// 1. Yüklemin `true` dönebildiği her yol, ya bir statik koleksiyon alanında `contains` sonucunun ya da
+///    tek oyunculu kontrolünün `true` dalından geçiyor (en az bir koleksiyon kontrolü var).
+/// 2. Bu alanlara modun hiçbir yerinde ekleme yapılmıyor; yalnızca parametresinde modun SUNUCUDAN
+///    İSTEMCİYE özel paket türü bulunan (paket alıcısı) metotlarda ekleniyor; temizleme / okuma serbest.
+///
+/// Sağlanırsa kısa gerekçe döner.
+pub fn server_gate(
+    data: &[u8],
+    name: &str,
+    desc: &str,
+    classes: &[(&str, &[u8])],
+    s2c: &HashSet<String>,
+) -> Option<String> {
+    if s2c.is_empty() {
+        return None;
+    }
+    let pr = parse(data)?;
+    let m = pr.raws.iter().find(|m| m.name == name && m.desc == desc)?;
+    let (cs, cl) = m.code?;
+    let code = &data[cs..cs + cl];
+    let ins = decode(code)?;
+    let at: HashMap<usize, usize> = ins.iter().enumerate().map(|(i, x)| (x.0, i)).collect();
+    let mr = |p: usize| pr.pool.member(u16::from_be_bytes([code[p + 1], code[p + 2]]));
+    // gate komutları: dallanma sırası -> doğru ardıl konumu
+    let mut gate_at: HashMap<usize, usize> = HashMap::new();
+    // izin kontrolü çağrıları (sonucu doğrudan döndürülebilir: `return F.contains(x)`)
+    let mut gate_calls: HashSet<usize> = HashSet::new();
+    let mut fields: Vec<(String, String)> = Vec::new();
+    for (i, &(p, op, _)) in ins.iter().enumerate() {
+        if !matches!(op, 0xb6 | 0xb9) {
+            continue;
+        }
+        let Some((o, n, d)) = mr(p) else { continue };
+        if !d.ends_with(")Z") {
+            continue;
+        }
+        let mut is_gate = false;
+        if o.starts_with("java/util/") && (n == "contains" || n == "containsKey") {
+            // alıcı: argümanlar tek değer yükleyen komutlarla (alan / yerel / sabit) yüklendiyse, onlardan
+            // hemen önce yüklenen statik koleksiyon alanı
+            let nargs = split_desc(&d).0.len();
+            let simple = |op: u8| matches!(op, 0x01..=0x19 | 0x1a..=0x2d | 0xb2);
+            if i > nargs {
+                let back: Vec<&(usize, u8, usize)> = ins[i - nargs - 1..i].iter().collect();
+                if back.iter().all(|x| {
+                    simple(x.1)
+                        && !matches!(x.1, 0x09 | 0x0a | 0x0e | 0x0f | 0x14 | 0x16 | 0x18 | 0x1e..=0x21 | 0x26..=0x29)
+                }) && back[0].1 == 0xb2
+                {
+                    if let Some((fo, fnm, fd)) = mr(back[0].0) {
+                        if fd.starts_with("Ljava/util/") && own_class(&fo) {
+                            if !fields.iter().any(|x| x.0 == fo && x.1 == fnm) {
+                                fields.push((fo, fnm));
+                            }
+                            is_gate = true;
+                        }
+                    }
+                }
+            }
+        } else if CLIENT_TYPES.contains(&o.as_str()) && SP_CHECKS.contains(&n.as_str()) {
+            is_gate = true;
+        }
+        if !is_gate {
+            continue;
+        }
+        gate_calls.insert(i);
+        let Some(&(bp, bop, bl)) = ins.get(i + 1) else { continue };
+        if bop != 0x99 && bop != 0x9a {
+            continue;
+        }
+        let tgt = (bp as i64 + i16::from_be_bytes([code[bp + 1], code[bp + 2]]) as i64) as usize;
+        gate_at.insert(i + 1, if bop == 0x99 { bp + bl } else { tgt });
+    }
+    if fields.is_empty() {
+        return None;
+    }
+    // Akış: (g: tüm yollar bir izin dalından geçti, z: yığın üstü sabit 0, ok: g || z)
+    type F3 = (bool, bool, bool);
+    let mut fact: Vec<Option<F3>> = vec![None; ins.len()];
+    let mut work: Vec<usize> = Vec::new();
+    let put = |idx: usize, f: F3, fact: &mut [Option<F3>], work: &mut Vec<usize>| {
+        let nf = match fact[idx] {
+            None => f,
+            Some(o) => (o.0 && f.0, o.1 && f.1, o.2 && f.2),
+        };
+        if fact[idx] != Some(nf) {
+            fact[idx] = Some(nf);
+            work.push(idx);
+        }
+    };
+    put(0, (false, false, false), &mut fact, &mut work);
+    for h in &m.handlers {
+        if let Some(&i) = at.get(h) {
+            put(i, (false, false, false), &mut fact, &mut work);
+        }
+    }
+    let mut steps = 0usize;
+    while let Some(i) = work.pop() {
+        steps += 1;
+        if steps > 200_000 {
+            return None;
+        }
+        let Some(f) = fact[i] else { continue };
+        let (p, op, l) = ins[i];
+        // komuttan sonraki durum (dallanmasız ardıl için)
+        let after: F3 = match op {
+            0x03 => (f.0, true, true),
+            0x00 | 0xa7 | 0xc8 => f,
+            _ if gate_calls.contains(&i) => (f.0, false, true),
+            _ => (f.0, false, f.0),
+        };
+        for sp in succs(code, p, op, l)? {
+            let &j = at.get(&sp)?;
+            let nf = match gate_at.get(&i) {
+                Some(&tru) if sp == tru => (true, false, true),
+                _ => after,
+            };
+            put(j, nf, &mut fact, &mut work);
+        }
+    }
+    for (i, &(_, op, _)) in ins.iter().enumerate() {
+        if op == 0xac {
+            if let Some(f) = fact[i] {
+                if !f.2 {
+                    return None;
+                }
+            }
+        }
+    }
+    // Alanlara yalnızca sunucu paketi alıcısında ekleme yapılıyor mu
+    for (fo, fnm) in &fields {
+        for (cn, cd) in classes {
+            if memchr::memmem::find(cd, fnm.as_bytes()).is_none() || memchr::memmem::find(cd, fo.as_bytes()).is_none() {
+                continue;
+            }
+            let cp = parse(cd)?;
+            for (om, c2, i2) in methods_of(&cp, cd) {
+                let mr2 = |p: usize| cp.pool.member(u16::from_be_bytes([c2[p + 1], c2[p + 2]]));
+                let (ops, _) = split_desc(&om.desc);
+                let payload_param = ops.iter().any(|t| {
+                    t.strip_prefix('L')
+                        .and_then(|x| x.strip_suffix(';'))
+                        .is_some_and(|x| s2c.contains(x))
+                });
+                for (k, &(p, op, _)) in i2.iter().enumerate() {
+                    if !matches!(op, 0xb2 | 0xb3) || !mr2(p).is_some_and(|(o, n, _)| o == *fo && n == *fnm) {
+                        continue;
+                    }
+                    if op == 0xb3 {
+                        if om.name != "<clinit>" || cn.trim_end_matches(".class") != fo {
+                            return None;
+                        }
+                        continue;
+                    }
+                    // tüketen ilk java/util çağrısı
+                    let mut used: Option<String> = None;
+                    for &(q, qop, _) in i2.iter().skip(k + 1).take(8) {
+                        if matches!(qop, 0xb6 | 0xb9) {
+                            if let Some((qo, qn, _)) = mr2(q) {
+                                if qo.starts_with("java/util/") {
+                                    used = Some(qn);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    match used {
+                        Some(u) if COLL_READ.contains(&u.as_str()) => {}
+                        Some(_) if payload_param => {}
+                        _ => return None,
+                    }
+                }
+            }
+        }
+    }
+    Some(format!(
+        "{}.{}: değişiklik yalnızca sunucunun modun özel paketiyle açtığı özellik listesinde ({}) varsa ya da \
+         tek oyunculu modda çalışıyor — sunucu izni",
+        pr.class.rsplit('/').next().unwrap_or(&pr.class),
+        name,
+        fields.iter().map(|f| f.1.as_str()).collect::<Vec<_>>().join(", ")
+    ))
+}
+
 /// Erişim noktası neden gerçek bir oyuncu eylemi DEĞİL (yoksa `None`).
 /// `this_player`: sınıf oyuncu sınıfına uygulanan bir mixin (this = oyunun kendi oyuncu nesnesi).
 pub fn rejection(flow: &Flow, s: &Site, this_player: bool) -> Option<&'static str> {
@@ -1064,6 +1859,10 @@ pub fn rejection(flow: &Flow, s: &Site, this_player: bool) -> Option<&'static st
     match s.recv {
         Base::Local | Base::Client => None,
         Base::New => Some("kodla oluşturulan (new) bir varlık / önizleme modeli üzerinde, oyuncunun kendisi değil"),
+        Base::Server => Some(
+            "sunucu tarafı oyuncu nesnesi (ServerPlayerEntity: modun yerel gölge / tahmin sunucusu ya da tek oyunculu \
+             sunucu) üzerinde, istemcinin kendi oyuncusu değil",
+        ),
         Base::This if this_player => None,
         Base::This if !flow.super_.starts_with("java/") => Some(
             "modun kendi varlık sınıfının nesnesi üzerinde (ör. sahte / önizleme oyuncusu), oyuncunun kendisi değil",
@@ -1132,6 +1931,11 @@ pub(crate) mod testkit {
             r.extend_from_slice(&nt.to_be_bytes());
             self.add(r)
         }
+        pub(crate) fn float(&mut self, v: f32) -> u16 {
+            let mut b = vec![4u8];
+            b.extend_from_slice(&v.to_bits().to_be_bytes());
+            self.add(b)
+        }
         pub(crate) fn int(&mut self, v: i32) -> u16 {
             let mut b = vec![3u8];
             b.extend_from_slice(&v.to_be_bytes());
@@ -1173,6 +1977,11 @@ pub(crate) mod testkit {
                     for x in xs {
                         self.ev(x, o);
                     }
+                }
+                Av::Ann(ty, pairs) => {
+                    o.push(b'@');
+                    let a = self.ann(ty, pairs);
+                    o.extend_from_slice(&a);
                 }
             }
         }
@@ -1280,6 +2089,8 @@ pub(crate) mod testkit {
         C(String),
         Z(bool),
         Arr(Vec<Av>),
+        /// İç içe ek açıklama (ör. @At).
+        Ann(String, Vec<(&'static str, Av)>),
     }
 
     pub(crate) fn op(o: u8, i: u16) -> Vec<u8> {

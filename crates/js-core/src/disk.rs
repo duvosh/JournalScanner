@@ -2507,8 +2507,7 @@ impl DiskScanner {
         self.add_flagged(res);
     }
 
-    fn add_flagged(&self, mut res: ScanResult) -> usize {
-        crate::private::mark(&mut res);
+    fn add_flagged(&self, res: ScanResult) -> usize {
         let copy = self.on_found.is_some().then(|| res.clone());
         let idx = {
             let mut sh = lk(&self.sh);

@@ -37,9 +37,6 @@ fn engine_summary(key: &str, category: &str) -> Option<&'static str> {
         "handle_closer" | "handle_closer_mod" => {
             "Başka programların açık dosyalarını kapatabilen bir araç içeriyor; oyunla bağlantısı doğrulanamadı."
         }
-        "private_cheat" => {
-            "Bu bir PRIVATE hile: kendini temiz bir mod / dosya gibi gösteriyor ya da kodunu ve yerini gizleyip loglarda görünmeden çalışıyor. Hile olduğu içerikten kanıtlandı; gerekçe aşağıda."
-        }
         "injector" => "Çalışan Minecraft'a dışarıdan kod sokan bir yükleyici (enjektör).",
         "native_injector" => "İçinde, Minecraft'a dışarıdan kod sokan bir Windows programı var.",
         "java_agent" if certain => "Minecraft'ın kodunu oyun sırasında değiştiren, kendini gizleyen bir Java ajanı.",

@@ -95,24 +95,8 @@ impl Out {
     pub fn add(&mut self, group: &str, rank: i32, title: &str, path: &str, t: f64, reason: &str, kanit: Vec<String>) {
         let rank = rank.clamp(0, 3);
         let (verdict, tag) = tag_of(rank);
-        // PRIVATE HİLE: yalnızca KESİN satırlar; gerekçe içerik kanıtından / bölümden gelir.
-        let pw = if rank >= 3 {
-            crate::private::hit_reasons(group, &kanit)
-        } else {
-            Vec::new()
-        };
-        let title_owned;
-        let title = if pw.is_empty() {
-            title
-        } else {
-            title_owned = format!("{} — {}", crate::private::ETIKET, title);
-            &title_owned
-        };
         let mut d = vec![format!("[{}] {}", goster_buyuk(&verdict), title)];
         d.push(format!("  Bölüm    : {}", group));
-        if !pw.is_empty() {
-            d.push(format!("  Private  : {}", pw.join("; ")));
-        }
         if !path.is_empty() {
             d.push(format!("  Yol      : {}", path));
         }
@@ -259,14 +243,7 @@ fn content_check_uncached(path: &str, sz: u64) -> CcOut {
             return None;
         }
         let h = crate::native::native_assess(&data)?;
-        let mut rows = h.rows;
-        if h.rank >= 3 {
-            rows.push(format!(
-                "{} Yerel (DLL / EXE) hile: Minecraft'ın mod listesinde ve loglarında görünmez",
-                crate::private::ISARET
-            ));
-        }
-        return Some((h.rank, format!("yerel kod analizi: {}", h.label), rows));
+        return Some((h.rank, format!("yerel kod analizi: {}", h.label), h.rows));
     }
     let kind = crate::disk::sniff(&head);
     // Önüne veri eklenmiş / BOM'lu jar'lar da yakalansın: dosya sonunda zip dizini var mı?
@@ -285,9 +262,11 @@ fn content_check_uncached(path: &str, sz: u64) -> CcOut {
     if kind == "zip" || kind == "class" || zip_tail() {
         let r = crate::logs::scan_path_full(path);
         if r.rank >= 1 && r.verdict != "OKUNAMADI" {
-            let mut f = findings(&r);
-            private_line(&mut f, &r);
-            return Some((r.rank, format!("içerik taraması: {}", goster_buyuk(&r.verdict)), f));
+            return Some((
+                r.rank,
+                format!("içerik taraması: {}", goster_buyuk(&r.verdict)),
+                findings(&r),
+            ));
         }
         return None;
     }
@@ -297,24 +276,14 @@ fn content_check_uncached(path: &str, sz: u64) -> CcOut {
         let d = ds.scan_paths(&[path.to_string()], "iz analizi");
         let best = d.results.iter().max_by_key(|r| r.rank)?;
         if best.rank >= 1 {
-            let mut f = findings(best);
-            private_line(&mut f, best);
             return Some((
                 best.rank,
                 format!("arşiv içeriği taraması: {}", goster_buyuk(&best.verdict)),
-                f,
+                findings(best),
             ));
         }
     }
     None
-}
-
-/// KESİN sonucun Private gerekçeleri kanıt satırına (işaretle) eklenir; satırı açan bölüm etiketler.
-fn private_line(ev: &mut StrList, r: &crate::jar::ScanResult) {
-    let why = crate::private::reasons(r);
-    if !why.is_empty() {
-        ev.push(format!("{} {}", crate::private::ISARET, why.join("; ")));
-    }
 }
 
 pub fn push_content(ev: &mut StrList, what: &str, cev: StrList) {

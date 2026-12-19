@@ -191,6 +191,10 @@ static CONCEPT_TR: &[(&str, &str)] = &[
     ("M_SLOT_CLICK_HANDLER", "Envanter tıklamalarını işleyen metot."),
     ("M_START_FALL_FLYING", "Elytra ile süzülmeyi başlatan metot."),
     (
+        "M_CAN_GLIDE",
+        "Oyuncunun süzülmeye başlayıp başlayamayacağını söyleyen kontrol (yalnızca okumak müdahale değildir).",
+    ),
+    (
         "M_TARGETING_MARGIN",
         "Varlığın vuruş kutusu payını veren metot (büyütülürse HitBox hilesi).",
     ),

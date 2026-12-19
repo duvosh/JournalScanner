@@ -177,6 +177,54 @@ fn names_of(a: &Analysis, f: impl Fn(&crate::jbytecode::JBeh) -> bool) -> String
     nm
 }
 
+/// İçerikten tespit aracı (hile tarayıcısı): birbirine rakip birden çok hile ailesinin imzasını taşıyan
+/// ve yalnızca okuyan bir EXE. Gerçek bir hile rakip ailelerin imzalarını taşımaz; oyuna JNI / JVMTI ile
+/// bağlanmadan, belleğe yazmadan ya da kod enjekte etmeden de çalışamaz. Hepsi gerekir:
+/// EXE (DLL değil); en az 4 farklı hile istemcisi adı; bilinen hile ailesi kod imzası / PDB izi yok;
+/// JVM bağlantısı yok (jvm.dll içe aktarımı, JNI_GetCreatedJavaVMs / AttachCurrentThread, JVMTI, Java_ /
+/// JNI_OnLoad / Agent_On* dışa aktarımı); enjeksiyon / kanca / ImGui / sınıf yükleyici izi yok; girdi taklidi
+/// ve iş parçacığı bağlamı değiştirme içe aktarımı yok; gömülü Java sınıfı / arşivi yok; gizlenme izi yok;
+/// isimden bağımsız davranış analizi hile yapısı görmüyor.
+fn read_only_scanner(a: &Analysis) -> bool {
+    let n = |c: u8| a.cat_labels[c as usize].len();
+    let jni_link = a.pe.imp_dlls.contains("jvm.dll")
+        || has_pat(a, "getcreatedjavavms")
+        || has_pat(a, "attachcurrentthread")
+        || a.jvmti_const
+        || n(C_JVMTI) > 0
+        || a.pe
+            .exps
+            .iter()
+            .any(|e| e.starts_with("Java_") || e == "JNI_OnLoad" || e.starts_with("Agent_On"));
+    let acts = [
+        "sendinput",
+        "mouse_event",
+        "keybd_event",
+        "setthreadcontext",
+        "ntsetcontextthread",
+        "writeprocessmemory",
+        "createremotethread",
+        "virtualallocex",
+        "setwindowshookexa",
+        "setwindowshookexw",
+    ];
+    a.is_pe
+        && !a.pe.is_dll
+        && a.client_distinct >= 4
+        && a.fam_w < 100
+        && !a.pdb_family
+        && !jni_link
+        && n(C_INJ) == 0
+        && n(C_HOOKLIB) == 0
+        && n(C_IMGUI) == 0
+        && n(C_CLASSLDR) == 0
+        && !acts.iter().any(|f| imp_fn(a, f))
+        && a.classes.is_empty()
+        && a.zip_count == 0
+        && a.h == 0
+        && a.nb_level < 2
+}
+
 pub fn decide(a: &mut Analysis) {
     let fam_w = a.fam_w;
     let n_a = a.cat_labels[C_CLIENT_A as usize].len() as i32;
@@ -185,10 +233,20 @@ pub fn decide(a: &mut Analysis) {
     let exe_only = a.is_pe && !a.pe.is_dll;
     let mut v = Verdict::Clean;
     let why: String;
+    let scanner = read_only_scanner(a);
     if a.client_distinct >= 8 || a.has_marker {
         v = Verdict::Tool;
         why = format!(
             "{} farklı hile istemci adı içeriyor: imza veritabanı/tarayıcı/araç (hile değil)",
+            a.client_distinct
+        );
+    } else if scanner {
+        v = Verdict::Tool;
+        why = format!(
+            "birbirine rakip {} farklı hile ailesinin adını / sınıf yolunu imza olarak taşıyan, yalnızca OKUYAN bir \
+             program (süreç listeleme / bellek okuma): JVM'e bağlanmıyor (JNI / JVMTI yok), kod enjekte etmiyor, \
+             belleğe yazmıyor, girdi taklit etmiyor, kanca kurmuyor, içinde Java yükü yok — hile tarayıcısı / tespit \
+             aracı (hile değil)",
             a.client_distinct
         );
     } else if fam_w >= 100 {
@@ -689,6 +747,29 @@ mod tests {
         a.trusted = true;
         decide(&mut a);
         assert_eq!(a.verdict, Verdict::Clean);
+    }
+    #[test]
+    fn yalnizca_okuyan_tarayici_arac_sayilir() {
+        // Birçok rakip hile ailesinin adını taşıyan, yalnızca okuyan EXE: tespit aracı.
+        let mut a = Analysis::default();
+        a.is_pe = true;
+        a.client_distinct = 5;
+        a.cat_labels[C_CLIENT_A as usize] = vec!["Wurst Client".into(), "Meteor Client".into(), "ThunderHack".into()];
+        a.s = 186;
+        a.t = 28;
+        a.jvm_cap = true;
+        decide(&mut a);
+        assert_eq!(a.verdict, Verdict::Tool, "{}", a.vreason);
+        // Belleğe yazabiliyorsa (enjeksiyon) araç sayılmaz.
+        let mut b = a.clone();
+        b.pe.imp_funcs.insert("writeprocessmemory".into());
+        decide(&mut b);
+        assert_ne!(b.verdict, Verdict::Tool, "{}", b.vreason);
+        // DLL (oyunun içine yüklenen) araç sayılmaz.
+        let mut c = a.clone();
+        c.pe.is_dll = true;
+        decide(&mut c);
+        assert_ne!(c.verdict, Verdict::Tool, "{}", c.vreason);
     }
     #[test]
     fn sd_levels() {
