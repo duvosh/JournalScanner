@@ -14,6 +14,7 @@ pub mod dllscan;
 pub mod envscan;
 pub mod events;
 pub mod forensic;
+pub mod htmlrep;
 pub mod inspect;
 pub mod jar;
 pub mod journal;

@@ -223,7 +223,11 @@ Not: Bu pencere tam bir Java kaynak kodu üretmez (JD-GUI gibi `if/for` yazmaz).
 
 Sol alttaki **"Raporu kaydet"** düğmesine basın ve kaydedeceğiniz yeri seçin. Dosya türünü de seçebilirsiniz:
 
-- **HTML (varsayılan):** Tarayıcıda açılan, renkli ve düzenli bir rapor. Birine göndermek için en uygunu.
+- **HTML (varsayılan):** Tarayıcıda açılan, renkli ve düzenli bir rapor. Birine göndermek için en uygunu. Rapor tek dosyadır, internet gerekmez; alan kişi programı açmadan her şeyi görür:
+  - **Bulgu dizini:** her işaretli dosya ve içindeki hile işlevleri; ada tıklayınca ayrıntısına iner.
+  - **Ayrıntılı bulgular:** her bulgu için Kısaca, Ne yapıyor, Kod yeri (sınıf ve metot) ve her kanıtın koddaki karşılığı ile ne işe yaradığı. "koda git" o metodun koduna atlar.
+  - **Kod incelemesi:** kanıt bulunan sınıfların ve hile koduyla birlikte çalışan sınıfların kodu. Bulguya neden olan satırlar renklidir (kırmızı kesin hile, turuncu yasaklı işlev, sarı şüpheli) ve altında o satırın ne yaptığı yazar. Kanıt tablosundaki satır numarasına tıklayınca o satır açılır.
+  - Raporun tamamında arama, tüm kodları aç / kapat, açık ve koyu tema, yazdırma. Çok büyük dosyalarda yalnızca bulgu satırlarının çevresi yazılır; rapor Discord'a gönderilebilecek boyutta kalır (sığmayan sınıflar listelenir, programdaki "Kodu incele" ile görülebilir).
 - **CSV:** Excel'de tablo olarak açılır.
 - **JSON:** Başka programlar için.
 - **TXT:** Düz metin.

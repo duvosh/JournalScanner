@@ -499,6 +499,11 @@ impl App {
             Some(v) if v.starts_with("TEMIZ") => 't',
             _ => 'n',
         };
+        let ayrintilar = if bicim == crate::export::Bicim::Html {
+            self.rapor_ayrintilari()
+        } else {
+            Vec::new()
+        };
         let rapor = crate::export::Rapor {
             surum: env!("CARGO_PKG_VERSION"),
             tarih: js_core::util::fmt_local(js_core::util::now_epoch(), "%d.%m.%Y %H:%M:%S"),
@@ -514,6 +519,7 @@ impl App {
                     satirlar: &self.ld[p.idx()].rows,
                 })
                 .collect(),
+            ayrintilar,
             metin: data,
         };
         let bytes = crate::export::uret(&rapor, bicim);
@@ -522,6 +528,56 @@ impl App {
             Ok(()) => self.set_foot(format!("Rapor kaydedildi: {}", p), 'x'),
             Err(_) => self.set_foot(format!("Rapor kaydedilemedi: {}", p), 'k'),
         }
+    }
+
+    /// HTML rapor için her işaretli satırın (kesin / yasaklı / şüpheli) ayrıntı metni ve dosya okunabiliyorsa
+    /// kod incelemesi. Aynı ayrıntıyı gösteren alt satırlar tek kayıtta birleşir.
+    fn rapor_ayrintilari(&self) -> Vec<js_core::htmlrep::Ayrinti> {
+        use js_core::htmlrep::{kod_raporu, Ayrinti};
+        const AZAMI_KAYIT: usize = 200;
+        let mut butce = js_core::htmlrep::KOD_BUTCESI;
+        let mut out: Vec<Ayrinti> = Vec::new();
+        for p in PAGES.iter().filter(|p| p.has_list()) {
+            let mut satir: Vec<&crate::model::TRow> = self.ld[p.idx()]
+                .rows
+                .iter()
+                .filter(|r| matches!(r.tag, 'k' | 'y' | 's'))
+                .collect();
+            let sira = |t: char| match t {
+                'k' => 0,
+                'y' => 1,
+                _ => 2,
+            };
+            satir.sort_by_key(|r| sira(r.tag));
+            let bas = out.len();
+            for r in satir {
+                if out.len() >= AZAMI_KAYIT {
+                    break;
+                }
+                let Some(detay) = self.detail_lines(*p, &r.iid) else {
+                    continue;
+                };
+                if let Some(a) = out[bas..].iter_mut().find(|a| a.detay == detay) {
+                    a.ek_iid.push(r.iid.clone());
+                    continue;
+                }
+                let hedef = self.inspect_target(*p, &r.iid);
+                let yol = hedef.as_ref().map(|h| h.0.clone()).unwrap_or_else(|| r.v2.clone());
+                let kod = hedef.map(|(yol, res)| kod_raporu(&yol, res.as_ref(), &mut butce));
+                out.push(Ayrinti {
+                    sekme: p.title().to_string(),
+                    iid: r.iid.clone(),
+                    ek_iid: Vec::new(),
+                    baslik: r.text.clone(),
+                    karar: r.v1.clone(),
+                    tag: r.tag,
+                    yol,
+                    detay,
+                    kod,
+                });
+            }
+        }
+        out
     }
 
     pub fn is_memory(&self, f: &js_core::dllscan::DllFinding) -> bool {

@@ -13,6 +13,8 @@ pub struct Rapor<'a> {
     pub genel_etiket: char,
     pub sayilar: [String; 5],
     pub sekmeler: Vec<Sekme<'a>>,
+    /// İşaretli satırların tam ayrıntısı ve kodları (yalnızca HTML raporda kullanılır).
+    pub ayrintilar: Vec<js_core::htmlrep::Ayrinti>,
     pub metin: String,
 }
 
@@ -194,21 +196,6 @@ fn json(r: &Rapor<'_>) -> String {
     o
 }
 
-fn esc(s: &str) -> String {
-    let mut o = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => o.push_str("&amp;"),
-            '<' => o.push_str("&lt;"),
-            '>' => o.push_str("&gt;"),
-            '"' => o.push_str("&quot;"),
-            '\'' => o.push_str("&#39;"),
-            c => o.push(c),
-        }
-    }
-    o
-}
-
 fn base64(b: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut o = String::with_capacity(b.len().div_ceil(3) * 4);
@@ -226,129 +213,40 @@ fn base64(b: &[u8]) -> String {
     o
 }
 
-const CSS: &str = r#"
-:root{--bg:#f6f7f9;--sf:#ffffff;--bd:#dfe3e8;--tx:#1d2330;--sub:#5d6675;--k:#c62828;--y:#d9480f;--s:#b7791f;--t:#2f855a;--i:#2b6cb0;--ac:#2b6cb0}
-@media (prefers-color-scheme:dark){:root{--bg:#14161b;--sf:#1c1f26;--bd:#2c313b;--tx:#e6e8ec;--sub:#9aa3b2;--k:#ff6b6b;--y:#ff922b;--s:#f2c94c;--t:#51cf66;--i:#74c0fc;--ac:#74c0fc}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.5 "Segoe UI",system-ui,sans-serif}
-.w{max-width:1200px;margin:0 auto;padding:24px 16px 48px}
-header{display:flex;align-items:center;gap:14px;margin-bottom:18px}header img{width:44px;height:44px}
-h1{font-size:22px;font-weight:600;margin:0}.meta{color:var(--sub);font-size:13px}
-.kart{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:14px 0 22px}
-.c{background:var(--sf);border:1px solid var(--bd);border-radius:12px;padding:12px 14px}.c b{display:block;font-size:26px;font-weight:600}
-.c span{font-size:12px;color:var(--sub);letter-spacing:.04em}
-.c.k b{color:var(--k)}.c.y b{color:var(--y)}.c.s b{color:var(--s)}.c.t b{color:var(--t)}
-.genel{background:var(--sf);border:1px solid var(--bd);border-left:6px solid var(--sub);border-radius:12px;padding:14px 18px;font-size:20px;font-weight:600}
-.genel.k{border-left-color:var(--k);color:var(--k)}.genel.y{border-left-color:var(--y);color:var(--y)}.genel.s{border-left-color:var(--s);color:var(--s)}.genel.t{border-left-color:var(--t);color:var(--t)}
-.ara{width:100%;padding:9px 12px;margin:18px 0 6px;border:1px solid var(--bd);border-radius:8px;background:var(--sf);color:var(--tx);font:inherit}
-section{margin-top:22px}h2{font-size:17px;font-weight:600;margin:0 0 8px}h2 small{color:var(--sub);font-weight:400}
-table{width:100%;border-collapse:collapse;background:var(--sf);border:1px solid var(--bd);border-radius:10px;overflow:hidden;table-layout:fixed}
-th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--bd);vertical-align:top;overflow-wrap:anywhere}
-th{font-size:12px;color:var(--sub);font-weight:600;background:var(--bg)}th:nth-child(1){width:34%}th:nth-child(2){width:18%}
-tr:last-child td{border-bottom:0}td.yol{font-family:Consolas,monospace;font-size:12px;color:var(--sub)}
-.b{display:inline-block;padding:1px 8px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid currentColor}
-.b.k{color:var(--k)}.b.y{color:var(--y)}.b.s{color:var(--s)}.b.t{color:var(--t)}.b.i{color:var(--i)}.b.n{color:var(--sub)}
-tr.k td:first-child{color:var(--k);font-weight:600}tr.y td:first-child{color:var(--y);font-weight:600}tr.s td:first-child{color:var(--s)}
-.bos{color:var(--sub);font-style:italic;padding:6px 0}
-details{margin-top:28px}summary{cursor:pointer;font-weight:600}pre{background:var(--sf);border:1px solid var(--bd);border-radius:10px;padding:14px;overflow:auto;font:12px/1.45 Consolas,monospace;white-space:pre-wrap}
-footer{margin-top:30px;color:var(--sub);font-size:12px}
-@media print{.ara{display:none}details{display:block}body{background:#fff;color:#000}}
-"#;
-
-const JS: &str = r#"
-const a=document.getElementById('ara');a&&a.addEventListener('input',()=>{const q=a.value.toLocaleLowerCase('tr');
-document.querySelectorAll('tbody tr').forEach(r=>{r.style.display=!q||r.textContent.toLocaleLowerCase('tr').includes(q)?'':'none'})});
-"#;
-
+/// Kaydedilen HTML rapor: js_core::htmlrep tek dosyalık, ayrıntılı (kanıtlar + kod) raporu üretir.
 fn html(r: &Rapor<'_>) -> String {
-    let mut o = String::with_capacity(r.metin.len() * 2 + 64 * 1024);
-    let logo = base64(include_bytes!("../assets/icon.png"));
-    o.push_str("<!doctype html>\n<html lang=\"tr\"><head><meta charset=\"utf-8\">");
-    o.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
-    o.push_str(&format!("<title>JournalScanner raporu - {}</title>", esc(&r.tarih)));
-    o.push_str(&format!("<link rel=\"icon\" href=\"data:image/png;base64,{logo}\">"));
-    o.push_str("<style>");
-    o.push_str(CSS);
-    o.push_str("</style></head><body><div class=\"w\">");
-    o.push_str(&format!(
-        "<header><img alt=\"\" src=\"data:image/png;base64,{logo}\"><div><h1>JournalScanner raporu</h1>\
-         <div class=\"meta\">v{} &middot; {}</div></div></header>",
-        esc(r.surum),
-        esc(&r.tarih)
-    ));
-    let (gk, gc) = match &r.genel_karar {
-        Some(k) => (k.as_str(), etiket(r.genel_etiket).1),
-        None => ("Tarama tamamlanmadı", "n"),
+    use js_core::htmlrep as h;
+    let rap = h::Rapor {
+        surum: r.surum.to_string(),
+        tarih: r.tarih.clone(),
+        genel_karar: r.genel_karar.clone(),
+        genel_etiket: r.genel_etiket,
+        sayilar: r.sayilar.clone(),
+        sekmeler: r
+            .sekmeler
+            .iter()
+            .map(|s| h::Sekme {
+                ad: s.ad.to_string(),
+                basliklar: s.basliklar.map(str::to_string),
+                satirlar: s
+                    .satirlar
+                    .iter()
+                    .map(|t| h::Satir {
+                        iid: t.iid.clone(),
+                        parent: t.parent.clone(),
+                        text: t.text.clone(),
+                        v1: t.v1.clone(),
+                        v2: t.v2.clone(),
+                        tag: t.tag,
+                    })
+                    .collect(),
+            })
+            .collect(),
+        ayrintilar: r.ayrintilar.clone(),
+        metin: r.metin.clone(),
+        logo_b64: base64(include_bytes!("../assets/icon.png")),
     };
-    o.push_str(&format!("<div class=\"genel {gc}\">Genel karar: {}</div>", esc(gk)));
-    let ad = [
-        ("TOPLAM", ""),
-        ("KESİN", "k"),
-        ("YASAKLI", "y"),
-        ("ŞÜPHELİ", "s"),
-        ("TEMİZ", "t"),
-    ];
-    o.push_str("<div class=\"kart\">");
-    for ((a, c), v) in ad.iter().zip(&r.sayilar) {
-        o.push_str(&format!("<div class=\"c {c}\"><span>{a}</span><b>{}</b></div>", esc(v)));
-    }
-    o.push_str("</div>");
-    o.push_str(
-        "<input id=\"ara\" class=\"ara\" type=\"search\" placeholder=\"Tüm tablolarda ara (dosya adı, karar, yol)\">",
-    );
-    for s in &r.sekmeler {
-        let satir = agac(s.satirlar);
-        let isaretli = s.satirlar.iter().filter(|x| matches!(x.tag, 'k' | 'y' | 's')).count();
-        o.push_str(&format!(
-            "<section><h2>{} <small>({} satır{})</small></h2>",
-            esc(s.ad),
-            s.satirlar.len(),
-            if isaretli > 0 {
-                format!(", {isaretli} bulgu")
-            } else {
-                String::new()
-            }
-        ));
-        if satir.is_empty() {
-            o.push_str("<div class=\"bos\">Kayıt yok.</div></section>");
-            continue;
-        }
-        o.push_str(&format!(
-            "<table><thead><tr><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody>",
-            esc(s.basliklar[0]),
-            esc(s.basliklar[1]),
-            esc(s.basliklar[2])
-        ));
-        for (row, d) in satir {
-            let (_, c) = etiket(row.tag);
-            let girinti = if d > 0 {
-                format!(" style=\"padding-left:{}px\"", 10 + d * 18)
-            } else {
-                String::new()
-            };
-            let karar = if row.v1.is_empty() {
-                String::new()
-            } else {
-                format!("<span class=\"b {c}\">{}</span>", esc(&row.v1))
-            };
-            o.push_str(&format!(
-                "<tr class=\"{c}\"><td{girinti}>{}</td><td>{karar}</td><td class=\"yol\">{}</td></tr>",
-                esc(&row.text),
-                esc(&row.v2)
-            ));
-        }
-        o.push_str("</tbody></table></section>");
-    }
-    o.push_str("<details><summary>Tam metin rapor</summary><pre>");
-    o.push_str(&esc(&r.metin));
-    o.push_str("</pre></details>");
-    o.push_str(&format!(
-        "<footer>JournalScanner v{} &middot; Tarama yalnızca okur; hiçbir dosya silinmez veya değiştirilmez.</footer>",
-        esc(r.surum)
-    ));
-    o.push_str("</div><script>");
-    o.push_str(JS);
-    o.push_str("</script></body></html>\n");
-    o
+    h::html(&rap)
 }
 
 #[cfg(test)]
@@ -375,6 +273,17 @@ mod tests {
                 basliklar: ["Ad", "Karar", "Yol"],
                 satirlar: s,
             }],
+            ayrintilar: vec![js_core::htmlrep::Ayrinti {
+                sekme: "Mod Taraması".into(),
+                iid: "a".into(),
+                ek_iid: vec!["a1".into()],
+                baslik: "hile.jar".into(),
+                karar: "Kesin hile".into(),
+                tag: 'k',
+                yol: "C:\\x\\hile.jar".into(),
+                detay: vec!["[KESİN HİLE] hile.jar".into(), "  >> TriggerBot  [KESİN HİLE]".into()],
+                kod: None,
+            }],
             metin: "satır 1\nsatır 2".into(),
         }
     }
@@ -394,6 +303,8 @@ mod tests {
         assert!(!h.contains("alt <b>"));
         assert!(h.contains("Genel karar: Kesin hile"));
         assert!(h.contains("data:image/png;base64,"));
+        assert!(h.contains("href=\"#d-Mod_Taramas_-a\""));
+        assert!(h.contains("TriggerBot"));
     }
 
     #[test]
