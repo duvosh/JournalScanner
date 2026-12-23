@@ -1,39 +1,36 @@
 # JournalScanner
 
-📖 **[Kullanım Kılavuzu](KULLANIM.md)**
+Windows için Minecraft hile tarayıcısı. Dosyaların içini okur, bu yüzden adı değiştirilmiş hileyi de bulur. Hiçbir dosyayı silmez ya da değiştirmez.
 
-Windows için Minecraft hile tarayıcısı. Dosyaların adına değil içeriğine bakar. Rust ile yazıldı, tek exe.
-
-**İndir:** [Releases](../../releases)
+[İndir](../../releases) · [Kullanım kılavuzu](KULLANIM.md)
 
 ## Kullanım
 
-`JournalScanner.exe` → sağ tık → **Yönetici olarak çalıştır**. **Tüm taramaları başlat** ile hepsini, ya da her sayfadaki **Tara** düğmesiyle yalnızca o kategoriyi tarayın. Tarama yalnızca okur, hiçbir dosyayı değiştirmez.
+`JournalScanner.exe` dosyasını yönetici olarak açıp **Taramayı başlat** düğmesine basın. Tek bir kategoriyi taramak isterseniz menüden seçebilirsiniz. Oyun açıkken tararsanız çalışan Minecraft da kontrol edilir.
+
+Sonucu HTML, CSV, JSON ya da metin olarak kaydedebilirsiniz.
+
+## 2.1'de ne değişti?
+
+Tarama hızlandı: aynı sürede 2,3 kat fazla dosya tarıyor ve %27 daha az RAM harcıyor. Tarama sırasındaki takılmalar da azaldı. Arayüzü ve HTML raporu yeniden yaptık.
 
 ## Derleme
 
-[Rust](https://rustup.rs) + Visual Studio Build Tools ("C++ ile masaüstü geliştirme"):
+[Rust](https://rustup.rs) ve Visual Studio Build Tools ("C++ ile masaüstü geliştirme") gerekir.
 
 ```bat
 cargo build --release -p js-gui
 ```
 
-Çıktı: `target\release\JournalScanner.exe`
-
-## Yapı
-
-| Klasör | İçerik |
-| --- | --- |
-| `crates/js-core` | Tarama motorları |
-| `crates/js-native` | DLL / bellek tarayıcısı |
-| `crates/js-gui` | Arayüz |
-| `crates/js-cli` | Komut satırı aracı |
+Program `target\release\JournalScanner.exe` olarak çıkar.
 
 ## Emeği geçenler
 
 - [Jestron](https://github.com/jesthub25): ana geliştirici, fikir
-- [duvo](https://github.com/duvofan): Rust portu
+- [duvo](https://github.com/duvofan): Rust portu, arayüz
 
 ## Lisans
 
-[MIT](LICENSE). Programı ücretsiz kullanabilir, kendi sunucunuzda ya da topluluğunuzda dağıtabilir, kodunu değiştirip kendi sürümünüzü yapabilirsiniz. Tek şart, lisans metnini ve emeği geçenlerin adını korumaktır.
+Copyright (C) 2026 jestron
+
+[GPL-3.0](LICENSE). Kullanabilir, dağıtabilir ve değiştirebilirsiniz. Değiştirip dağıtırsanız kaynak kodunu da aynı lisansla açmanız, telif satırlarını korumanız ve değişiklik yaptığınızı belirtmeniz gerekir.

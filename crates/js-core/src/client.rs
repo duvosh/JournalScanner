@@ -648,6 +648,7 @@ fn scan_many(paths: &[String], stop: Option<&StopFlag>) -> BTreeMap<String, Resu
                 if i >= paths.len() || stop.is_some_and(|s| s.is_set()) {
                     break;
                 }
+                crate::load::background();
                 let r = Arc::new(scan_jar(&paths[i]));
                 if let Ok(mut g) = res.lock() {
                     g[i] = Some(r);
@@ -1893,6 +1894,7 @@ pub fn scan_active_clients(
     procs_override: Option<&[ProcInfo]>,
     stop: Option<&StopFlag>,
 ) -> ClientResult {
+    crate::load::background();
     let mut res = ClientResult::default();
     let t0 = now_epoch();
     res.time = t0;

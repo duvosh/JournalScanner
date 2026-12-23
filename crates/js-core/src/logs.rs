@@ -1072,6 +1072,7 @@ fn build_dev_index(max_secs: f64) -> DevIndex {
     std::thread::scope(|s| {
         for _ in 0..nt {
             s.spawn(|| {
+                crate::load::background();
                 let mut local: Vec<(String, String, String)> = Vec::new();
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
@@ -1087,6 +1088,10 @@ fn build_dev_index(max_secs: f64) -> DevIndex {
                         Some(h) if h == b"PK\x03\x04" => {}
                         _ => continue,
                     }
+                    // Küçük jar'lar beklemez (dizinin süresi sınırlı); belleği şişiren büyükler sıraya girer.
+                    let _permit = file_size(p)
+                        .filter(|s| *s > 8 << 20)
+                        .map(|s| crate::load::permit(s * 3));
                     let Some(data) = read_file(p, -1, 0) else { continue };
                     archives.fetch_add(1, Ordering::Relaxed);
                     for (id, ver) in jar_meta_bytes(&data) {
@@ -1161,6 +1166,7 @@ pub fn scan_path_full(label: &str) -> ResultSP {
         Some(k) => {
             let inner = &label[k + 2..];
             let mut res: Option<ScanResult> = None;
+            let _permit = crate::load::permit(sz + (256 << 20));
             if let Some(data) = read_file(outer, -1, 0) {
                 let mut z = ZipReader::new();
                 if z.open(&data) {
@@ -1287,6 +1293,7 @@ pub fn scan_logs(
     progress: Option<ProgressFn>,
     now: f64,
 ) -> LogScan {
+    crate::load::background();
     let t0 = now_epoch();
     let now = if now <= 0.0 { now_epoch() } else { now };
     let mut out = LogScan {
@@ -1497,6 +1504,7 @@ pub fn scan_logs(
                         if i >= paths.len() {
                             break;
                         }
+                        crate::load::background();
                         let r = scan_path_full(&paths[i]);
                         if let Ok(mut g) = codes.lock() {
                             g[i] = Some(r);

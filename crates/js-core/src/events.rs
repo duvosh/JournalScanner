@@ -23,6 +23,7 @@ pub struct EventResult {
 }
 
 pub fn scan_ntfs_events(days: i32) -> EventResult {
+    crate::load::background();
     let mut r = EventResult::default();
     let mut evs: Vec<RawEvent> = Vec::new();
     let mut err = String::new();

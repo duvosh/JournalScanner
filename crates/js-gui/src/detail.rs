@@ -1,11 +1,8 @@
-//! Alt bilgi paneli (seçili satırın ayrıntısı) ve düz metin görüntüleyici.
-//! Uygulama durumuna bağlı değildir; yalnızca tema ve bileşenleri kullanır.
+//! Bir bulgunun ayrıntı metnini parçalara ayırır (özet, dosya bilgisi, bulgular, kanıt satırları) ve düz metni gösterir.
 
-use crate::api::{basename, fold};
-use crate::icons::Icon;
-use crate::theme::{self, sb};
-use crate::widgets::{self, Kind};
-use egui::{vec2, Align, Color32, Layout, RichText, Sense, TextStyle, Ui};
+use crate::api::fold;
+use crate::theme;
+use egui::{Color32, RichText, TextStyle, Ui};
 
 pub fn text_view(ui: &mut Ui, lines: &[String], id: impl std::hash::Hash) {
     let rh = ui.text_style_height(&TextStyle::Monospace) + 3.0;
@@ -73,228 +70,188 @@ pub fn verdict_col(key: &str) -> Color32 {
     }
 }
 
-struct Parsed {
-    head: Option<(String, String)>,
-    kv: Vec<(String, String)>,
-    bullets: Vec<(String, Vec<String>)>,
-    raw: Vec<String>,
+/// Ayrıntı metnindeki tek bir bulgu (">> ..." satırı ve altındakiler).
+#[derive(Clone, Default)]
+pub struct Bulgu {
+    pub ad: String,
+    pub renk: Color32,
+    pub kisaca: String,
+    pub ne: String,
+    /// Kanıtın bulunduğu yerler ve o sınıfın görevi.
+    pub yerler: Vec<(String, String)>,
+    pub kanit: Vec<Kanit>,
+    pub diger: Vec<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct Kanit {
+    pub tur: String,
+    pub metin: String,
+    pub not: String,
+}
+
+#[derive(Clone, Default)]
+pub struct Ayrinti {
+    pub bas: Option<(String, String)>,
+    pub kv: Vec<(String, String)>,
+    pub bulgular: Vec<Bulgu>,
+    pub ham: Vec<String>,
 }
 
 fn kv_of(line: &str) -> Option<(String, String)> {
     let ind = line.len() - line.trim_start().len();
     let t = line.trim();
-    if ind >= 5 || t.starts_with(">>") || t.starts_with('-') || t.starts_with('[') {
+    if ind >= 5 || t.starts_with(['-', '[', '>', '=', '└', '↳']) {
         return None;
     }
-    let i = t.find(" : ")?;
-    let k = t[..i].trim();
-    if k.is_empty() || k.chars().count() > 20 || k.contains(':') {
-        return None;
-    }
-    Some((k.to_string(), t[i + 3..].trim().to_string()))
+    let i = t.find(": ")?;
+    let (k, v) = (t[..i].trim(), t[i + 1..].trim());
+    let n = k.chars().count();
+    let ok = (2..=28).contains(&n) && k.chars().next().is_some_and(char::is_uppercase) && !k.contains(['(', '|', '.']);
+    (ok && !v.is_empty()).then(|| (k.to_string(), v.to_string()))
 }
 
-fn parse(lines: &[String]) -> Parsed {
-    let mut p = Parsed {
-        head: None,
-        kv: Vec::new(),
-        bullets: Vec::new(),
-        raw: Vec::new(),
-    };
+/// Bulgu başlığının sonundaki "[KESİN HİLE]" etiketini ayırır.
+fn etiketli(t: &str) -> (String, Color32) {
+    if let Some(i) = t.rfind('[') {
+        let c = verdict_col(&t[i..]);
+        if c != theme::INFO && t.ends_with(']') {
+            return (t[..i].trim().to_string(), c);
+        }
+    }
+    (t.to_string(), theme::INFO)
+}
+
+pub fn ayir(lines: &[String]) -> Ayrinti {
+    let mut p = Ayrinti::default();
     for (i, l) in lines.iter().enumerate() {
         let t = l.trim();
-        if t.is_empty() {
+        if t.is_empty() || t.chars().all(|c| c == '=' || c == '-') {
             continue;
         }
         if i == 0 && t.starts_with('[') {
             if let Some(e) = t.find(']') {
-                p.head = Some((t[1..e].to_string(), t[e + 1..].trim().to_string()));
+                p.bas = Some((t[1..e].to_string(), t[e + 1..].trim().to_string()));
                 continue;
             }
         }
         let ind = l.len() - l.trim_start().len();
         if let Some(rest) = t.strip_prefix(">>") {
-            p.bullets.push((rest.trim().to_string(), Vec::new()));
-        } else if let Some(kv) = kv_of(l) {
-            p.kv.push(kv);
-        } else if (ind >= 5 || t.starts_with('-')) && !p.bullets.is_empty() {
-            if let Some(b) = p.bullets.last_mut() {
-                b.1.push(t.to_string());
+            let (ad, renk) = etiketli(rest.trim());
+            p.bulgular.push(Bulgu {
+                ad,
+                renk,
+                ..Default::default()
+            });
+            continue;
+        }
+        if ind < 5 {
+            if let Some(kv) = kv_of(l) {
+                p.kv.push(kv);
+                continue;
             }
-        } else {
-            p.raw.push(l.replace('\t', "    "));
+        }
+        let Some(b) = p.bulgular.last_mut().filter(|_| ind >= 5) else {
+            p.ham.push(l.replace('\t', "    "));
+            continue;
+        };
+        if let Some(n) = t.strip_prefix('↳') {
+            if let Some(k) = b.kanit.last_mut() {
+                k.not = n.trim().to_string();
+                continue;
+            }
+        }
+        if let Some(r) = t.strip_prefix("- [") {
+            if let Some((tur, m)) = r.split_once(']') {
+                b.kanit.push(Kanit {
+                    tur: tur.to_string(),
+                    metin: m.trim().to_string(),
+                    not: String::new(),
+                });
+                continue;
+            }
+        }
+        match t.split_once(" : ").map(|(k, v)| (k.trim(), v.trim().to_string())) {
+            Some(("Kısaca", v)) => b.kisaca = v,
+            Some(("Ne yapıyor", v)) => {
+                let (ne, ek) = v.split_once(">>").unwrap_or((&v, ""));
+                b.ne = ne.trim().to_string();
+                b.diger.extend((!ek.trim().is_empty()).then(|| ek.trim().to_string()));
+            }
+            Some(("Kod yeri", v)) => b.yerler.push((v, String::new())),
+            Some(("Bu sınıf", v)) if !b.yerler.is_empty() => {
+                if let Some(y) = b.yerler.last_mut() {
+                    y.1 = v;
+                }
+            }
+            _ => b.diger.push(t.to_string()),
         }
     }
     p
 }
 
-pub struct DetailAct {
-    pub open: bool,
-    pub copy: bool,
-    pub inspect: bool,
-}
+impl Ayrinti {
+    pub fn deger(&self, k: &str) -> Option<&str> {
+        self.kv.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str())
+    }
 
-/// Bulgu başlığının sonundaki "[KESİN HİLE]" etiketinden rengi bulur.
-fn bullet_col(txt: &str, fallback: Color32) -> Color32 {
-    match txt.rfind('[') {
-        Some(i) => {
-            let c = verdict_col(&txt[i..]);
-            if c == theme::INFO {
-                fallback
+    /// Bulgunun tek cümlelik sebebi.
+    pub fn neden(&self) -> String {
+        for k in ["Özet", "Neden", "Açıklama", "Karar"] {
+            if let Some(v) = self.deger(k) {
+                return v.to_string();
+            }
+        }
+        if let Some(b) = self.bulgular.first() {
+            return if b.kisaca.is_empty() {
+                b.ad.clone()
             } else {
-                c
-            }
-        }
-        None => fallback,
-    }
-}
-
-/// Bulgunun alt satırı: anahtar ("Kısaca", "Kod yeri" ...) ve kanıt satırları ayrı biçimlerde çizilir.
-fn sub_line(ui: &mut Ui, s: &str, col: Color32) {
-    let key_val = |s: &str| -> Option<(String, String)> {
-        let i = s.find(" : ")?;
-        let k = s[..i].trim();
-        (k.chars().count() <= 12 && !k.starts_with('-')).then(|| (k.to_string(), s[i + 3..].trim().to_string()))
-    };
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        if let Some(rest) = s.strip_prefix('↳') {
-            ui.add_space(44.0);
-            ui.add(egui::Label::new(RichText::new(format!("↳ {}", rest.trim())).size(12.5).color(theme::SUB)).wrap());
-            return;
-        }
-        ui.add_space(20.0);
-        if let Some((k, v)) = key_val(s) {
-            ui.add_sized(
-                vec2(76.0, 18.0),
-                egui::Label::new(RichText::new(k.as_str()).size(12.0).color(theme::FAINT)),
-            );
-            let t = match k.as_str() {
-                "Kısaca" => RichText::new(v).size(13.0).color(theme::TEXT),
-                "Kod yeri" => RichText::new(v).monospace().size(12.0).color(theme::ACCENT_HI),
-                "Bu sınıf" => RichText::new(v).size(12.5).color(col),
-                _ => RichText::new(v).size(12.5).color(theme::SUB),
+                b.kisaca.clone()
             };
-            ui.add(egui::Label::new(t).wrap());
-        } else {
-            ui.add(egui::Label::new(RichText::new(s).monospace().size(12.0).color(theme::MUTED)).wrap());
         }
-    });
-}
-
-pub fn detail_view(
-    ui: &mut Ui,
-    lines: &[String],
-    id: impl std::hash::Hash + Copy,
-    can_open: bool,
-    can_inspect: bool,
-) -> DetailAct {
-    let p = parse(lines);
-    let mut act = DetailAct {
-        open: false,
-        copy: false,
-        inspect: false,
-    };
-    let structured = p.head.is_some() || !p.kv.is_empty() || !p.bullets.is_empty();
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        match &p.head {
-            Some((v, name)) => {
-                let c = verdict_col(v);
-                widgets::badge(ui, v, c, theme::SURFACE);
-                let n = if name.contains(['\\', '/']) {
-                    basename(name)
-                } else {
-                    name.clone()
-                };
-                ui.add(egui::Label::new(RichText::new(n).font(sb(15.0)).color(theme::TEXT)).truncate());
-            }
-            None => widgets::section_label(ui, "KANIT / AYRINTI"),
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if widgets::button(ui, Some(Icon::Copy), "Kopyala", Kind::Small)
-                .on_hover_text("Ayrıntı metnini panoya kopyala")
-                .clicked()
-            {
-                act.copy = true;
-            }
-            if can_open
-                && widgets::button(ui, Some(Icon::Folder), "Klasörü aç", Kind::Small)
-                    .on_hover_text("Dosyayı Gezgin'de göster")
-                    .clicked()
-            {
-                act.open = true;
-            }
-            if can_inspect
-                && widgets::button(ui, Some(Icon::Search), "Kodu incele", Kind::Small)
-                    .on_hover_text(
-                        "Java decompiler (JD-GUI / Recaf benzeri): dosyanın içindeki sınıfları ve kodu açar; \
-                         kesin / yasaklı / şüpheli bulguya neden olan satırları renkli gösterir",
-                    )
-                    .clicked()
-            {
-                act.inspect = true;
-            }
-        });
-    });
-    ui.add_space(4.0);
-    if !structured {
-        text_view(ui, lines, (id, "raw"));
-        return act;
+        self.ham
+            .first()
+            .filter(|s| !s.trim_end().ends_with(':'))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default()
     }
-    let dot_col = p.head.as_ref().map_or(theme::INFO, |(v, _)| verdict_col(v));
-    egui::ScrollArea::vertical()
-        .id_salt((id, "card"))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
-            if !p.kv.is_empty() {
-                egui::Grid::new((id, "kv"))
-                    .num_columns(2)
-                    .spacing([16.0, 5.0])
-                    .min_row_height(22.0)
-                    .show(ui, |ui| {
-                        for (k, v) in &p.kv {
-                            ui.label(RichText::new(k).size(12.5).color(theme::FAINT));
-                            let mono = matches!(k.as_str(), "Yol" | "SHA-256" | "Konum");
-                            let t = if mono {
-                                RichText::new(v).monospace().size(12.0).color(theme::TEXT)
-                            } else if k == "Özet" {
-                                RichText::new(v).size(13.5).color(dot_col)
-                            } else {
-                                RichText::new(v).size(13.0).color(theme::TEXT)
-                            };
-                            ui.add(egui::Label::new(t).wrap());
-                            ui.end_row();
-                        }
-                    });
-            }
-            for (txt, subs) in &p.bullets {
-                let col = bullet_col(txt, dot_col);
-                ui.add_space(4.0);
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let (r, _) = ui.allocate_exact_size(vec2(8.0, 18.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 4.0, col);
-                    ui.add(egui::Label::new(RichText::new(txt).font(sb(13.5)).color(theme::TEXT)).wrap());
-                });
-                for s in subs {
-                    sub_line(ui, s, col);
+
+    /// Ayrıntıdaki gerçek zaman kayıtları (en eski önce).
+    pub fn zamanlar(&self) -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = Vec::new();
+        for (k, d) in &self.kv {
+            let ad = match k.as_str() {
+                "Son çalışmalar" => "Çalıştırıldı",
+                "Son ziyaret" => "Site ziyaret edildi",
+                "Zaman" => self.deger("Eylem").unwrap_or("Kaydedildi"),
+                "Tarih" => "Tarih",
+                k => k,
+            };
+            for z in d.split(", ") {
+                let z = z.trim();
+                if tarih_mi(z) {
+                    v.push((z.to_string(), ad.to_string()));
                 }
             }
-            if !p.raw.is_empty() {
-                ui.add_space(4.0);
-                egui::CollapsingHeader::new(RichText::new("Teknik ayrıntı").size(12.5).color(theme::SUB))
-                    .id_salt((id, "tech"))
-                    .show(ui, |ui| {
-                        for l in &p.raw {
-                            ui.add(
-                                egui::Label::new(RichText::new(l).monospace().size(12.0).color(theme::MUTED))
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                            );
-                        }
-                    });
-            }
-        });
-    act
+        }
+        v.sort_by_key(|z| siralama(&z.0));
+        v.dedup();
+        v
+    }
+}
+
+fn tarih_mi(s: &str) -> bool {
+    let b = s.as_bytes();
+    let r = |i: usize| b.get(i).is_some_and(u8::is_ascii_digit);
+    let iso = (0..4).all(r) && b.get(4) == Some(&b'-') && r(5) && r(6) && b.get(7) == Some(&b'-');
+    let tr = r(0) && r(1) && b.get(2) == Some(&b'.') && r(3) && r(4) && b.get(5) == Some(&b'.') && (6..10).all(r);
+    (iso || tr) && s.chars().count() <= 24
+}
+
+/// "gg.aa.yyyy ss:dd" biçimini de yıl başta olacak şekilde sıralanabilir yapar.
+fn siralama(s: &str) -> String {
+    match (s.get(..2), s.get(3..5), s.get(6..10)) {
+        (Some(g), Some(a), Some(y)) if s.as_bytes().get(2) == Some(&b'.') => format!("{y}-{a}-{g}{}", &s[10..]),
+        _ => s.to_string(),
+    }
 }

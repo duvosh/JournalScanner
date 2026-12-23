@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Page {
@@ -81,9 +81,6 @@ impl Page {
             _ => ["", "", ""],
         }
     }
-    pub fn verdict_boxes(self) -> bool {
-        self != Page::Dev
-    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -150,121 +147,56 @@ pub fn match_expr(value: &str, expr: &str) -> bool {
     v.contains(&e)
 }
 
+#[derive(Default)]
 pub struct ListDetail {
     pub rows: Vec<TRow>,
+    /// Satır sırası ve ağaçtaki derinliği.
     pub shown: Vec<(usize, usize)>,
-    pub query: String,
-    pub edit: String,
-    pub col: usize,
-    pub default_col: usize,
-    pub verdicts: [bool; 4],
     pub selected: String,
+    /// Satır yokken gösterilen kategori metni.
     pub detail: Vec<String>,
-    pub split: f32,
-    pub scroll_to_selected: bool,
+    /// Satırlar her değiştiğinde artar.
+    pub surum: u64,
 }
 
-impl Default for ListDetail {
-    fn default() -> Self {
-        ListDetail {
-            rows: Vec::new(),
-            shown: Vec::new(),
-            query: String::new(),
-            edit: String::new(),
-            col: 0,
-            default_col: 0,
-            verdicts: [true; 4],
-            selected: String::new(),
-            detail: Vec::new(),
-            split: 0.58,
-            scroll_to_selected: false,
-        }
+/// Arama: "ad:", "karar:", "yol:" önekleri, ";" ile birden çok koşul, "&&", "||", "!!" (hariç) desteklenir.
+pub fn satir_uyar(r: &TRow, sorgu: &str) -> bool {
+    if sorgu.trim().is_empty() {
+        return true;
     }
+    let karar = format!("{} {}", r.v1, crate::api::goster(&r.v1));
+    let hepsi = format!("{}\n{}\n{}", r.text, karar, r.v2);
+    sorgu.split(';').map(str::trim).filter(|s| !s.is_empty()).all(|parca| {
+        let (alan, ifade) = match parca.split_once(':') {
+            Some((c, x)) => match c.trim().to_lowercase().as_str() {
+                "ad" => (r.text.as_str(), x),
+                "karar" => (karar.as_str(), x),
+                "yol" => (r.v2.as_str(), x),
+                _ => (hepsi.as_str(), parca),
+            },
+            None => (hepsi.as_str(), parca),
+        };
+        match_expr(alan, ifade)
+    })
 }
 
 impl ListDetail {
-    fn row_match(&self, r: &TRow) -> bool {
-        let vi = match r.tag {
-            'k' => Some(0),
-            'y' => Some(1),
-            's' => Some(2),
-            't' => Some(3),
-            _ => None,
-        };
-        if let Some(vi) = vi {
-            if !self.verdicts[vi] {
-                return false;
-            }
-        }
-        let q = self.query.trim();
-        if q.is_empty() {
-            return true;
-        }
-        let karar = format!("{} {}", r.v1, crate::api::goster(&r.v1));
-        let fields = [r.text.as_str(), karar.as_str(), r.v2.as_str()];
-        for part in q.split(';') {
-            let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
-            let mut col = self.default_col;
-            let mut expr = part;
-            if let Some((c, rest)) = part.split_once(':') {
-                match c.trim().to_lowercase().as_str() {
-                    "ad" => {
-                        col = 0;
-                        expr = rest;
-                    }
-                    "karar" => {
-                        col = 1;
-                        expr = rest;
-                    }
-                    "yol" => {
-                        col = 2;
-                        expr = rest;
-                    }
-                    _ => {}
-                }
-            }
-            if !match_expr(fields[col], expr) {
-                return false;
-            }
-        }
-        true
-    }
-
     pub fn refresh(&mut self) {
-        let parents: HashMap<&str, &str> = self.rows.iter().map(|r| (r.iid.as_str(), r.parent.as_str())).collect();
-        let mut keep: HashSet<&str> = HashSet::new();
-        for r in &self.rows {
-            if self.row_match(r) {
-                keep.insert(r.iid.as_str());
-            }
-        }
-        let initial: Vec<&str> = keep.iter().copied().collect();
-        for iid in initial {
-            let mut p = parents.get(iid).copied().unwrap_or("");
-            let mut guard = 0;
-            while !p.is_empty() && guard < 64 {
-                keep.insert(p);
-                p = parents.get(p).copied().unwrap_or("");
-                guard += 1;
-            }
-        }
-        let mut shown = Vec::new();
-        for (i, r) in self.rows.iter().enumerate() {
-            if !keep.contains(r.iid.as_str()) {
-                continue;
-            }
-            let mut d = 0;
-            let mut p = r.parent.as_str();
-            while !p.is_empty() && keep.contains(p) && d < 6 {
-                d += 1;
-                p = parents.get(p).copied().unwrap_or("");
-            }
-            shown.push((i, d));
-        }
-        self.shown = shown;
+        self.surum += 1;
+        let ust: HashMap<&str, &str> = self.rows.iter().map(|r| (r.iid.as_str(), r.parent.as_str())).collect();
+        self.shown = self
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let (mut d, mut p) = (0, r.parent.as_str());
+                while !p.is_empty() && ust.contains_key(p) && d < 6 {
+                    d += 1;
+                    p = ust.get(p).copied().unwrap_or("");
+                }
+                (i, d)
+            })
+            .collect();
     }
 
     pub fn set_rows(&mut self, rows: Vec<TRow>) {
@@ -272,13 +204,7 @@ impl ListDetail {
         self.refresh();
     }
 
-    pub fn shown_index_of(&self, iid: &str) -> Option<usize> {
-        self.shown.iter().position(|&(i, _)| self.rows[i].iid == iid)
-    }
-
-    pub fn selected_path(&self) -> String {
-        self.shown_index_of(&self.selected)
-            .map(|k| self.rows[self.shown[k].0].v2.clone())
-            .unwrap_or_default()
+    pub fn satir(&self, iid: &str) -> Option<&TRow> {
+        self.rows.iter().find(|r| r.iid == iid)
     }
 }

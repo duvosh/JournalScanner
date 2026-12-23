@@ -1355,6 +1355,12 @@ pub struct DirEntry {
     pub size: u64,
     pub attrs: u32,
     pub mtime: f64,
+    /// NTFS değişim zamanı (ctime); 0 = bilinmiyor. Yalnızca `list_dir_full` doldurur.
+    pub ctime: f64,
+    /// Oluşturma zamanı; 0 = bilinmiyor. Yalnızca `list_dir_full` doldurur.
+    pub btime: f64,
+    /// Dosya kimliği (MFT kayıt no + sıra no); 0 = bilinmiyor. Yalnızca `list_dir_full` doldurur.
+    pub id: u64,
 }
 
 struct FindHandle(HANDLE);
@@ -1431,6 +1437,156 @@ pub fn listdir_names(dir: &str) -> StrList {
         StrList::new()
     }
 }
+/// `list_dir` ile aynı liste, ek olarak NTFS değişim zamanı ve dosya kimliği. Dosyalar açılmaz. Dosya sistemi
+/// desteklemiyorsa `list_dir`'e düşer (o zaman ctime / id 0 kalır).
+pub fn list_dir_full(dir: &str, out: &mut Vec<DirEntry>) -> bool {
+    use windows::Win32::Storage::FileSystem::{
+        FileIdBothDirectoryInfo, GetFileInformationByHandleEx, FILE_FLAG_BACKUP_SEMANTICS,
+    };
+    out.clear();
+    let mut w = longw_raw(dir);
+    if w.last() == Some(&(b':' as u16)) {
+        w.push(b'\\' as u16);
+    }
+    w.push(0);
+    // SAFETY: `w` NUL ile biten geçerli yol.
+    let h = unsafe {
+        CreateFileW(
+            PCWSTR(w.as_ptr()),
+            0x0010_0001, // SYNCHRONIZE | FILE_LIST_DIRECTORY
+            FILE_SHARE_MODE(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0),
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    };
+    let h = match h {
+        Ok(h) if h != INVALID_HANDLE_VALUE => Handle(h),
+        _ => return list_dir(dir, out),
+    };
+    const BUF: usize = 64 * 1024;
+    let mut buf = vec![0u64; BUF / 8]; // 8 bayt hizalı
+    loop {
+        // SAFETY: tutamak geçerli; tampon boyutu doğru verilir.
+        let ok =
+            unsafe { GetFileInformationByHandleEx(h.0, FileIdBothDirectoryInfo, buf.as_mut_ptr().cast(), BUF as u32) };
+        if let Err(e) = ok {
+            // 0x12: liste bitti. Başka hata: eski yoldan baştan.
+            return e.code().0 as u32 == 0x8007_0012 || list_dir(dir, out);
+        }
+        // SAFETY: u64 tamponunun bayt görünümü; uzunluk aynı bellek bölgesi.
+        let b = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), BUF) };
+        let mut off = 0usize;
+        while off + 104 <= BUF {
+            let r = &b[off..];
+            let next = rd32(r) as usize;
+            let nlen = rd32(&r[60..]) as usize;
+            let nb = r.get(104..104 + nlen).unwrap_or(&[]);
+            let nw: Vec<u16> = nb.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+            if nw != [b'.' as u16] && nw != [b'.' as u16, b'.' as u16] {
+                let name = narrow(&nw);
+                let attrs = rd32(&r[56..]);
+                let reparse = attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
+                let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+                let time = |o: usize| filetime_to_epoch(rd64(&r[o..])).unwrap_or(0.0);
+                out.push(DirEntry {
+                    path: path_join(dir, &name),
+                    name,
+                    is_dir,
+                    is_file: !is_dir,
+                    // Yeniden ayrıştırma noktasında EaSize alanı etiketi taşır.
+                    is_link: reparse && rd32(&r[64..]) == IO_REPARSE_TAG_SYMLINK,
+                    reparse,
+                    size: rd64(&r[40..]),
+                    attrs,
+                    mtime: time(24),
+                    ctime: time(32),
+                    btime: time(8),
+                    id: rd64(&r[96..]),
+                });
+            }
+            if next == 0 {
+                break;
+            }
+            off += next;
+        }
+    }
+}
+
+/// Dosyanın içeriğini açmadan öğrenilenler.
+#[derive(Debug, Clone, Default)]
+pub struct FileProbe {
+    /// NTFS değişim zamanı; 0 = bilinmiyor.
+    pub ctime: f64,
+    /// En büyük ek veri akışının boyutu.
+    pub max_stream: u64,
+}
+
+/// Yalnızca öznitelik izniyle açar: içerik okunmaz, virüs tarayıcısı beklenmez. None: açılamadı.
+pub fn probe_file(p: &str) -> Option<FileProbe> {
+    use windows::Win32::Storage::FileSystem::{
+        FileBasicInfo, FileStreamInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    };
+    let w = longw(p);
+    // SAFETY: `w` NUL ile biten geçerli yol.
+    let h = unsafe {
+        CreateFileW(
+            PCWSTR(w.as_ptr()),
+            0x80, // FILE_READ_ATTRIBUTES
+            FILE_SHARE_MODE(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0),
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    };
+    let h = match h {
+        Ok(h) if h != INVALID_HANDLE_VALUE => Handle(h),
+        _ => return None,
+    };
+    let mut out = FileProbe::default();
+    let mut bi = FILE_BASIC_INFO::default();
+    // SAFETY: tutamak geçerli; yapı boyutu doğru verilir.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            h.0,
+            FileBasicInfo,
+            (&raw mut bi).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if ok.is_ok() {
+        out.ctime = filetime_to_epoch(bi.ChangeTime as u64).unwrap_or(0.0);
+    }
+    let mut buf = [0u64; 512]; // 4 KB, 8 bayt hizalı
+                               // SAFETY: tutamak geçerli; tampon boyutu doğru verilir.
+    let ok = unsafe { GetFileInformationByHandleEx(h.0, FileStreamInfo, buf.as_mut_ptr().cast(), 4096) };
+    match ok {
+        Ok(()) => {
+            // SAFETY: u64 tamponunun bayt görünümü; uzunluk aynı bellek bölgesi.
+            let b = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), 4096) };
+            let mut off = 0usize;
+            while off + 24 <= b.len() {
+                let next = rd32(&b[off..]) as usize;
+                let nlen = rd32(&b[off + 4..]) as usize;
+                // Adsız ana akış "::$DATA" biçimindedir (7 karakter).
+                if nlen > 14 {
+                    out.max_stream = out.max_stream.max(rd64(&b[off + 8..]));
+                }
+                if next == 0 {
+                    break;
+                }
+                off += next;
+            }
+        }
+        // 0xEA: akışlar 4 KB'a sığmadı, yani çok sayıda ek akış var.
+        Err(e) if e.code().0 as u32 == 0x8007_00EA => out.max_stream = u64::MAX,
+        Err(_) => {}
+    }
+    Some(out)
+}
+
 pub fn walk_files(root: &str, cb: &mut dyn FnMut(&str), max_files: i32) {
     let mut stack: Vec<String> = vec![root.to_string()];
     let mut n = 0i32;

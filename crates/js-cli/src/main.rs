@@ -1,6 +1,6 @@
 use js_core::client::{active_lines, scan_active_clients};
 use js_core::devices::scan_devices;
-use js_core::disk::DiskScanner;
+use js_core::disk::{DiskMode, DiskScanner};
 use js_core::events::scan_ntfs_events;
 use js_core::jar::{scan_directory, scan_jar, scan_jar_bytes, ScanResult};
 use js_core::learn::{learn_export_lines, learn_from_result, learn_path, learn_save};
@@ -89,8 +89,24 @@ fn run(args: &[String]) -> i32 {
             0
         }
         "disk" => {
-            let roots: Vec<String> = args[2..].to_vec();
-            let mut ds = DiskScanner::new(roots, None, None, 0, Vec::new());
+            // jscli disk [--hizli | --derin] [--sure=<saniye>] <klasör / sürücü...>
+            let mode = match args.get(2).map(String::as_str) {
+                Some("--hizli") => DiskMode::Quick,
+                Some("--derin") => DiskMode::Deep,
+                _ => DiskMode::Everything,
+            };
+            let roots: Vec<String> = args[2..].iter().filter(|a| !a.starts_with("--")).cloned().collect();
+            let stop = std::sync::Arc::new(js_core::util::StopFlag::new());
+            if let Some(s) = args.iter().find_map(|a| a.strip_prefix("--sure=")?.parse().ok()) {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(s));
+                    stop.set();
+                });
+            }
+            let mut ds = DiskScanner::new(roots, None, Some(stop), 0, Vec::new());
+            ds.set_mode(mode);
+            ds.set_bulk_is_reason(!args.iter().any(|a| a == "--toplu-atla"));
             let d = ds.run();
             for r in &d.results {
                 let mut j = res_json(r);
@@ -107,7 +123,7 @@ fn run(args: &[String]) -> i32 {
             }
             let s = &d.stats;
             eprintln!(
-                "files={} dirs={} archives={} texts={} denied={} flagged={} containers={} loose={} unopened={} {:.1}s",
+                "files={} dirs={} archives={} texts={} denied={} flagged={} containers={} loose={} unopened={} acilan={} elenen={} mft={} {:.1}s",
                 s.files,
                 s.dirs,
                 s.archives,
@@ -117,6 +133,9 @@ fn run(args: &[String]) -> i32 {
                 s.containers,
                 s.loose_groups,
                 s.unopened,
+                s.opened,
+                s.skipped_rule,
+                s.mft_volumes,
                 d.duration
             );
             0

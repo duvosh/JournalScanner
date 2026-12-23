@@ -8,7 +8,7 @@ use crate::util::*;
 use crate::zipr::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 pub use crate::selfid::{is_own_component, own_tool_markers};
 pub use crate::trusted::{apply_known_good, classify_trusted};
@@ -170,6 +170,8 @@ pub struct TrustInfo {
 }
 
 const MAX_INNER: u64 = 150 * 1024 * 1024;
+/// Bir arşivde tam yerel kod analizinden geçen en çok program sayısı.
+const NATIVE_ASSESS_MAX: usize = 24;
 const MAX_NESTED_DEPTH: i32 = 3;
 const SMALL_MOD_UNITS: usize = 40;
 const MAX_CHAIN: usize = 40;
@@ -390,29 +392,61 @@ fn bstarts(b: &[u8], p: &[u8]) -> bool {
     b.starts_with(p)
 }
 
+/// Programın SABİT ad listeleri için hızlı karma (FxHash). Dosyadan gelen adlar bu tablolara eklenmez, yalnızca
+/// aranır; bu yüzden kasıtlı çakışma üretilip tarama yavaşlatılamaz.
+#[derive(Default)]
+struct NameHasher(u64);
+
+impl NameHasher {
+    fn add(&mut self, w: u64) {
+        self.0 = (self.0.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl std::hash::Hasher for NameHasher {
+    fn write(&mut self, b: &[u8]) {
+        let (words, rest) = b.as_chunks::<8>();
+        for w in words {
+            self.add(u64::from_le_bytes(*w));
+        }
+        for &c in rest {
+            self.add(c as u64);
+        }
+    }
+    fn write_u8(&mut self, _: u8) {} // str sonu işareti
+    fn finish(&self) -> u64 {
+        // Tablo üst bitleri de kullanır; son karıştırma şart.
+        self.0 ^ (self.0 >> 32)
+    }
+}
+
+type NameState = std::hash::BuildHasherDefault<NameHasher>;
+type NameSet = HashSet<&'static str, NameState>;
+type NameMap<V> = HashMap<&'static str, V, NameState>;
+
 #[derive(Default)]
 struct MI {
-    inter: HashSet<&'static str>,
-    names: HashSet<&'static str>,
-    owners: HashSet<&'static str>,
+    inter: NameSet,
+    names: NameSet,
+    owners: NameSet,
 }
 
 struct Names {
-    classes: HashMap<&'static str, HashSet<&'static str>>,
-    members: HashMap<&'static str, MI>,
-    readable: HashMap<&'static str, &'static str>,
-    client_only_classes: HashSet<&'static str>,
+    classes: NameMap<NameSet>,
+    members: NameMap<MI>,
+    readable: NameMap<&'static str>,
+    client_only_classes: NameSet,
     known_pfx: Vec<&'static str>,
     known_api_bytes: Vec<&'static str>,
-    empty: HashSet<&'static str>,
-    players: HashSet<&'static str>,
-    rot: HashSet<&'static str>,
-    kb_input: HashSet<&'static str>,
+    empty: NameSet,
+    players: NameSet,
+    rot: NameSet,
+    kb_input: NameSet,
 }
 
 impl Names {
     fn new() -> Names {
-        let mut classes: HashMap<&'static str, HashSet<&'static str>> = HashMap::new();
+        let mut classes: NameMap<NameSet> = NameMap::default();
         for kv in MC_CLASSES.iter() {
             classes.insert(kv.0, kv.1.iter().copied().collect());
         }
@@ -420,7 +454,7 @@ impl Names {
         for kv in MC_OWNER_GROUPS.iter() {
             og.insert(kv.0, kv.1);
         }
-        let mut members: HashMap<&'static str, MI> = HashMap::new();
+        let mut members: NameMap<MI> = NameMap::default();
         for m in MC_MEMBERS.iter() {
             let mut x = MI::default();
             x.inter.extend(m.inter.iter().copied());
@@ -435,11 +469,11 @@ impl Names {
             }
             members.insert(m.key, x);
         }
-        let mut readable = HashMap::new();
+        let mut readable = NameMap::default();
         for kv in MC_READABLE.iter() {
             readable.insert(kv.0, kv.1);
         }
-        let mut client_only_classes = HashSet::new();
+        let mut client_only_classes = NameSet::default();
         for kv in MC_CLASSES.iter() {
             let cl = kv.1.iter().any(|y| y.starts_with("net/minecraft/client/"));
             if !cl {
@@ -467,10 +501,10 @@ impl Names {
             client_only_classes,
             known_pfx,
             known_api_bytes,
-            empty: HashSet::new(),
-            players: HashSet::new(),
-            rot: HashSet::new(),
-            kb_input: HashSet::new(),
+            empty: NameSet::default(),
+            players: NameSet::default(),
+            rot: NameSet::default(),
+            kb_input: NameSet::default(),
         };
         for k in ["C_CLIENT_PLAYER", "C_ABSTRACT_CLIENT_PLAYER", "C_PLAYER"] {
             let s: Vec<&'static str> = n.cls(k).iter().copied().collect();
@@ -488,7 +522,7 @@ impl Names {
         }
         n
     }
-    fn cls(&self, k: &str) -> &HashSet<&'static str> {
+    fn cls(&self, k: &str) -> &NameSet {
         self.classes.get(k).unwrap_or(&self.empty)
     }
     fn mem(&self, k: &str) -> Option<&MI> {
@@ -751,10 +785,10 @@ const ACTION_CONCEPTS: &[&str] = &[
     "M_SET_HEALTH",
 ];
 
-fn action_names() -> &'static HashSet<&'static str> {
-    static S: OnceLock<HashSet<&'static str>> = OnceLock::new();
+fn action_names() -> &'static NameSet {
+    static S: OnceLock<NameSet> = OnceLock::new();
     S.get_or_init(|| {
-        let mut s: HashSet<&'static str> = HashSet::new();
+        let mut s: NameSet = NameSet::default();
         for m in MC_MEMBERS.iter() {
             if ACTION_CONCEPTS.contains(&m.key) {
                 s.extend(m.inter.iter().copied());
@@ -767,8 +801,8 @@ fn action_names() -> &'static HashSet<&'static str> {
 }
 
 /// Oyuncu nesnesine uygulanabilen mixin hedefleri (this = oyunun kendi varlığı, ör. oyuncu).
-fn entity_classes() -> &'static HashSet<&'static str> {
-    static S: OnceLock<HashSet<&'static str>> = OnceLock::new();
+fn entity_classes() -> &'static NameSet {
+    static S: OnceLock<NameSet> = OnceLock::new();
     S.get_or_init(|| {
         let keys = [
             "C_ENTITY",
@@ -779,7 +813,7 @@ fn entity_classes() -> &'static HashSet<&'static str> {
             "C_CLIENT_PLAYER_BASES",
             "C_ABILITIES",
         ];
-        let mut s: HashSet<&'static str> = HashSet::new();
+        let mut s: NameSet = NameSet::default();
         for (k, v) in MC_CLASSES.iter() {
             if keys.contains(k) {
                 s.extend(v.iter().copied());
@@ -833,7 +867,7 @@ fn apply_verification(ev: &mut ClassEv, data: &[u8]) {
             }
         }
     }
-    let rejected: HashSet<MKey> = agg
+    let rejected: BTreeSet<MKey> = agg
         .iter()
         .filter(|(k, a)| a.0 > 0 && a.1 == a.0 && !fl.handles.contains(&(k.0.clone(), k.1.clone())))
         .map(|(k, _)| k.clone())
@@ -1612,7 +1646,7 @@ impl Ctx {
     fn access_used(&self, a: &Hook) -> bool {
         self.opaque || a.decl.is_empty() || self.called.contains(&(a.decl.clone(), a.mmethod.clone()))
     }
-    fn eff_intersects(&self, owner: Option<&str>, ev: &ClassEv, set: &HashSet<&str>) -> bool {
+    fn eff_intersects(&self, owner: Option<&str>, ev: &ClassEv, set: &NameSet) -> bool {
         match owner {
             None => ev.targets.iter().any(|t| set.contains(t.as_str())),
             Some(o) => {
@@ -1624,7 +1658,7 @@ impl Ctx {
             }
         }
     }
-    fn eff_min_in(&self, owner: Option<&str>, ev: &ClassEv, set: &HashSet<&str>) -> Option<String> {
+    fn eff_min_in(&self, owner: Option<&str>, ev: &ClassEv, set: &NameSet) -> Option<String> {
         let mut cands: Vec<&str> = Vec::new();
         match owner {
             None => {
@@ -1701,7 +1735,7 @@ fn pick<'a, T>(
     items: &'a [T],
     key: impl Fn(&T) -> (Option<&str>, &str),
     ok: &impl Fn(Option<&str>, &str) -> bool,
-    inter: &HashSet<&str>,
+    inter: &NameSet,
 ) -> Option<&'a T> {
     let mut best: Option<&'a T> = None;
     for it in items {
@@ -4188,11 +4222,14 @@ fn loader_checks(
         || opaque_bytes > 0;
     // Gömülü yerel kütüphaneler (ör. profil aracının DLL'i) de temiz olmalı: enjektör ya da riskli yerel kod
     // varsa bu yol alınmaz ve olağan denetim sürer.
-    let natives_clean = nested_pe.iter().take(24).all(|np| {
-        let mut ex = String::new();
-        let mut evd: StrList = Vec::new();
-        !pe_injector_check(&np.1, &mut ex, &mut evd) && crate::native::native_assess(&np.1).is_none()
-    });
+    // Pahalı analiz: yalnızca öteki koşulların hepsi sağlanınca sorulur.
+    let natives_clean = || {
+        nested_pe.iter().take(24).all(|np| {
+            let mut ex = String::new();
+            let mut evd: StrList = Vec::new();
+            !pe_injector_check(&np.1, &mut ex, &mut evd) && crate::native::native_assess(&np.1).is_none()
+        })
+    };
     if agent.ok
         && !rows_instr.is_empty()
         && !legit
@@ -4200,7 +4237,7 @@ fn loader_checks(
         && !text_mc
         && !reflects_members
         && !hides_code
-        && natives_clean
+        && natives_clean()
         && (!appends_jar || own_payload)
     {
         res.notes.push(format!(
@@ -4347,7 +4384,7 @@ fn loader_checks(
             return;
         }
     }
-    for np in nested_pe.iter().take(24) {
+    for np in nested_pe.iter().take(NATIVE_ASSESS_MAX) {
         if let Some(h) = crate::native::native_assess(&np.1) {
             let f = native_finding(&h, &np.0);
             res.findings.push(f);
@@ -4863,6 +4900,8 @@ fn run_signatures<'a>(
         out
     }
 
+    // Birimin komşuları imzaya bağlı değildir; birim başına bir kez hesaplanır.
+    let mut expanded: Vec<Option<(StrList, Vec<&'a ClassEv>)>> = vec![None; units.len()];
     let mut midx: Option<MethodIndex> = None;
     let mut chain_list: Vec<(usize, usize, EvP)> = Vec::new();
 
@@ -4953,7 +4992,7 @@ fn run_signatures<'a>(
             }
             continue;
         }
-        for un in &units {
+        for (i, un) in units.iter().enumerate() {
             if match_groups(sig.groups, sig.exclude, &un.1, &ctx, &mut g) && accept(sig, &un.1, &g) {
                 let mut u = Unit::default();
                 u.unit = dotted(&un.0);
@@ -4961,13 +5000,16 @@ fn run_signatures<'a>(
                 hits.push(u);
                 continue;
             }
-            let mut extra: StrList = Vec::new();
-            let ext = expand(&un.0, &un.1, &mut extra, &ui, &units, &jar_classes);
-            if !extra.is_empty() && match_groups(sig.groups, sig.exclude, &ext, &ctx, &mut g) && accept(sig, &ext, &g) {
+            let (extra, ext) = expanded[i].get_or_insert_with(|| {
+                let mut extra: StrList = Vec::new();
+                let ext = expand(&un.0, &un.1, &mut extra, &ui, &units, &jar_classes);
+                (extra, ext)
+            });
+            if !extra.is_empty() && match_groups(sig.groups, sig.exclude, ext, &ctx, &mut g) && accept(sig, ext, &g) {
                 let mut u = Unit::default();
                 u.unit = dotted(&un.0);
                 u.merged = true;
-                for x in &extra {
+                for x in extra.iter() {
                     u.via.push(dotted(x));
                 }
                 u.groups = g.clone();
@@ -5492,6 +5534,7 @@ pub fn scan_jar_bytes(
     disk_mode: bool,
     stop: Option<&StopFlag>,
 ) -> ScanResult {
+    let _permit = crate::load::permit(crate::load::jar_cost(data_in.len() as u64));
     scan_jar_bytes_raw(display_name, data_in, depth, path_label, disk_mode, stop)
 }
 
@@ -5638,7 +5681,12 @@ fn scan_jar_bytes_raw(
             }
         }
         if bstarts(&b, b"MZ") && b.len() > 1024 {
-            pe_entries.push((n.clone(), b));
+            // Büyük kurulum paketlerinde yüzlerce DLL birlikte bellekte kalmasın: loader_checks'in zaten sonuçsuz
+            // geçeceği dosyanın içeriği burada bırakılır (kayıt ve sırası korunur).
+            let keep = pe_injector_check(&b, &mut String::new(), &mut Vec::new())
+                || (pe_entries.len() < NATIVE_ASSESS_MAX
+                    && (crate::native::prefilter(&b) || crate::native::identity_hit(&b).is_some()));
+            pe_entries.push((n.clone(), if keep { b } else { Bytes::new() }));
             continue;
         }
         if b.len() >= 4096 && opaque_bytes < (1u64 << 32) {
@@ -6536,7 +6584,52 @@ fn scan_jar_bytes_raw(
     res
 }
 
+type SharedSlot = Arc<OnceLock<ScanResult>>;
+
+/// Aynı içerik (SHA-256) program açık olduğu sürece bir kez analiz edilir; mod / istemci / log taramaları
+/// sonucu paylaşır. Yalnızca bellekte tutulur: diske yazılsaydı oyuncu dosyayı elle "temiz" yapabilirdi.
+static SHARED_SCANS: LazyLock<Mutex<HashMap<String, SharedSlot>>> = LazyLock::new(Default::default);
+
+/// `scan_jar_bytes(.., disk_mode = false)` sonucunu paylaşır. Analiz yalnızca içeriğe bağlıdır; yol ve ad
+/// sadece etikettir ve her çağrıda yeniden yazılır. Disk taraması (disk_mode = true) bunu KULLANMAZ.
+fn scan_jar_shared(path: &str, data: &[u8]) -> ScanResult {
+    let name = path_basename(path);
+    let slot = match SHARED_SCANS.lock() {
+        Ok(mut g) => {
+            if g.len() >= 6000 {
+                g.clear();
+            }
+            g.entry(sha256_hex(data)).or_default().clone()
+        }
+        Err(_) => SharedSlot::default(),
+    };
+    // Aynı içeriği isteyen ikinci iş parçacığı burada ilkinin bitmesini bekler.
+    let mut res = slot
+        .get_or_init(|| scan_jar_bytes(&name, data, 0, path, false, None))
+        .clone();
+    if res.file != path {
+        let old = std::mem::take(&mut res.file);
+        relabel_nested(&mut res.nested, &old, path);
+        res.file = path.to_string();
+    }
+    res.name = name;
+    res
+}
+
+/// İç jar etiketleri "dış yol !/ iç ad" biçimindedir; dış yol değişince önek de değişir.
+fn relabel_nested(nested: &mut [ScanResult], old: &str, new: &str) {
+    for sub in nested {
+        if let Some(rest) = sub.file.strip_prefix(old) {
+            sub.file = format!("{}{}", new, rest);
+        }
+        relabel_nested(&mut sub.nested, old, new);
+    }
+}
+
 pub fn scan_jar(path: &str) -> ScanResult {
+    // Dosya okunmadan önce: sırada bekleyenler içeriği bellekte tutmasın. Ortak önbellek yuvasından önce alınması da
+    // şart; yoksa yuvayı bekleyenler bütün izinleri tutup analizi yapanı kilitlerdi.
+    let _permit = crate::load::permit(crate::load::jar_cost(file_size(path).unwrap_or(0)));
     let Some(data) = read_file(path, -1, 0) else {
         let mut r = ScanResult::default();
         r.file = path.to_string();
@@ -6550,7 +6643,7 @@ pub fn scan_jar(path: &str) -> ScanResult {
     if data.starts_with(b"MZ") && data.len() > 1024 {
         return scan_native_file(path, &data);
     }
-    let mut res = scan_jar_bytes(&path_basename(path), &data, 0, path, false, None);
+    let mut res = scan_jar_shared(path, &data);
     if !py_lower(path).ends_with(".jar") {
         res.notes
             .push("Dosya uzantısı .jar değil ama içeriği bir mod arşivi (gizlenmiş olabilir).".to_string());
@@ -6698,6 +6791,7 @@ pub fn scan_files_cb(
             let done = &done;
             let mu = &mu;
             let work = move || -> Vec<(usize, ScanResult)> {
+                crate::load::background();
                 let mut local: Vec<(usize, ScanResult)> = Vec::new();
                 loop {
                     let i = next.fetch_add(1, Ordering::SeqCst);
@@ -6741,6 +6835,23 @@ pub fn scan_files_cb(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_scan_matches_fresh_scan() {
+        let mut inner = crate::zipr::ZipWriter::new();
+        inner.add("onbellek/Ic.txt", b"ic");
+        let inner = inner.finish();
+        let mut outer = crate::zipr::ZipWriter::new();
+        outer.add("META-INF/jars/ic.jar", &inner);
+        let data = outer.finish();
+        // İkinci ve üçüncü yol önbellekten gelir; sonuç sıfırdan taramayla birebir aynı olmalı.
+        for p in ["C:/a/bir.jar", "C:/b/iki.jar", "C:/a/bir.jar"] {
+            let shared = scan_jar_shared(p, &data);
+            let fresh = scan_jar_bytes(&path_basename(p), &data, 0, p, false, None);
+            assert_eq!(shared.nested.len(), 1);
+            assert_eq!(format!("{:?}", shared), format!("{:?}", fresh));
+        }
+    }
 
     fn elytra_jar(local: bool) -> Vec<u8> {
         use crate::verify::testkit::{op, Cb};

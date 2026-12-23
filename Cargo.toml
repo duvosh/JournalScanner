@@ -4,7 +4,8 @@ members = ["crates/js-core", "crates/js-native", "crates/js-gui", "crates/js-cli
 
 [workspace.package]
 edition = "2021"
-version = "2.0.28"
+version = "2.1.0"
+license = "GPL-3.0-only"
 
 [workspace.dependencies]
 js-core = { path = "crates/js-core" }
@@ -15,7 +16,8 @@ fancy-regex = "0.14"
 aho-corasick = "1"
 memchr = "2"
 iced-x86 = { version = "1.21", default-features = false, features = ["decoder", "std", "instr_info"] }
-flate2 = "1"
+# zlib-rs: saf Rust, varsayılan miniz_oxide'dan hızlı
+flate2 = { version = "1", features = ["zlib-rs"] }
 bzip2 = { version = "0.5", default-features = false, features = ["libbz2-rs-sys"] }
 lzma-rs = "0.3"
 liblzma = "0.4"

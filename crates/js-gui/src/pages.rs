@@ -1,7 +1,7 @@
 use crate::api::{self, basename, goster, rank_verdict, rtail, uslice};
 use crate::app::{App, CItem, DItem};
 use crate::model::{Page, TRow};
-use crate::theme::{rank_tag, verdict_color};
+use crate::theme::rank_tag;
 use js_core::jar::ScanResult;
 use js_core::report as rep;
 use std::collections::BTreeMap;
@@ -103,18 +103,7 @@ impl App {
     }
 
     pub fn table_select(&mut self, p: Page, iid: &str) {
-        let l = &mut self.ld[p.idx()];
-        l.selected = iid.to_string();
-        if l.shown_index_of(iid).is_some() {
-            l.scroll_to_selected = true;
-            self.on_select(p, iid);
-        }
-    }
-
-    pub fn on_select(&mut self, p: Page, iid: &str) {
-        if let Some(lines) = self.detail_lines(p, iid) {
-            self.fill(p, lines);
-        }
+        self.ld[p.idx()].selected = iid.to_string();
     }
 
     pub fn set_rows(&mut self, p: Page, rows: Vec<TRow>) {
@@ -293,6 +282,19 @@ impl App {
                 )
             }
             Page::Dev => self.dev_detail(iid),
+            Page::Evt => {
+                let e = self.event_result.findings.get(iid.parse::<usize>().ok()?)?;
+                let mut l = vec![
+                    "  Özet : NTFS günlüğünde fsutil ya da System işlem birimli bir olay kaydı var.".to_string(),
+                    format!("  Zaman : {}", e.time),
+                    format!("  Olay : {}", e.event_id),
+                    format!("  İşlem birimi : {}", e.process),
+                    format!("  Alan : {}", e.process_field),
+                    format!("  Kayıt : #{}", e.record_id),
+                ];
+                l.extend(e.data.iter().map(|(k, v)| format!("      {k} = {}", uslice(v, 300))));
+                Some(l)
+            }
             Page::Disk => {
                 if let Some(n) = iid.strip_prefix('L') {
                     return n
@@ -1087,9 +1089,10 @@ impl App {
         let d = &self.disk;
         self.lbl_disk = (
             format!(
-                "{}{} dosya · {} arşiv · {:.0} sn · Karar: {}",
+                "{}{} · {} dosya açıldı · {} arşiv · {:.0} sn · Karar: {}",
                 if d.stopped { "Durduruldu · " } else { "" },
-                d.stats.files,
+                d.mode.name(),
+                d.stats.opened,
                 d.stats.archives,
                 d.duration,
                 shown_verdict
@@ -1234,19 +1237,32 @@ impl App {
         ];
         ev.extend(api::event_lines(&self.event_result));
         self.evt_lines = ev;
+        let rows = self
+            .event_result
+            .findings
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                TRow::new(
+                    i.to_string(),
+                    "",
+                    format!("Olay {}, {}", e.event_id, basename(&e.process)),
+                    "Elle bakın",
+                    e.time.clone(),
+                    'e',
+                )
+            })
+            .collect();
+        self.set_rows(Page::Evt, rows);
     }
 }
 
 pub fn verdict_tag(v: &str) -> char {
-    let c = verdict_color(v);
-    if c == crate::theme::BAD {
-        'k'
-    } else if c == crate::theme::WARN {
-        'y'
-    } else if c == crate::theme::SUS {
-        's'
-    } else {
-        't'
+    match v {
+        "KESIN HILE" => 'k',
+        "YASAKLI ISLEV" => 'y',
+        "SUPHELI" => 's',
+        _ => 't',
     }
 }
 

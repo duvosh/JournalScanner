@@ -669,6 +669,7 @@ fn tag_order(t: char) -> i32 {
 }
 
 pub fn scan_browsers(days: i32, progress: Option<StrProgress>, stop: Option<&StopFlag>) -> BrowserScan {
+    crate::load::background();
     let mut s = BrowserScan::default();
     #[allow(unused_mut)]
     let mut profiles = discover_from_env();

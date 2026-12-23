@@ -917,6 +917,85 @@ pub struct EmuStats {
     pub steps: u64,
 }
 
+/// Tohumlar: yığına sabit veri yazan küme ya da bellekte yerinde XOR/ADD/SUB çözme. Komutlar sırayla verilir.
+#[derive(Default)]
+struct SeedScan {
+    seeds: Vec<(usize, usize)>,               // (ilk, son) komut indeksi
+    cur: Option<(usize, usize, usize, bool)>, // ilk, son, sabit bayt, xmm/çözme
+    prev_imm64: bool,
+}
+
+impl SeedScan {
+    fn feed(&mut self, k: usize, i: &Instruction) {
+        let prev_imm64 = std::mem::replace(&mut self.prev_imm64, i.op_kind(1) == OpKind::Immediate64);
+        if i.op_count() < 2 || i.op_kind(0) != OpKind::Memory {
+            return;
+        }
+        let mut bytes = 0usize;
+        let mut strong = false;
+        let src = i.op_kind(1);
+        if matches!(i.memory_base(), Register::RSP | Register::RBP) && i.memory_index() == Register::None {
+            match src {
+                OpKind::Immediate8
+                | OpKind::Immediate16
+                | OpKind::Immediate32
+                | OpKind::Immediate8to32
+                | OpKind::Immediate32to64
+                | OpKind::Immediate8to64 => {
+                    if i.mnemonic() == Mnemonic::Mov && i.immediate(1) != 0 {
+                        bytes = i.memory_size().size();
+                    }
+                    if matches!(i.mnemonic(), Mnemonic::Xor | Mnemonic::Add | Mnemonic::Sub) {
+                        strong = true;
+                        bytes = 1;
+                    }
+                }
+                OpKind::Register => {
+                    let r = i.op_register(1);
+                    if xmm(r).is_some() && i.memory_size().size() >= 8 {
+                        bytes = 8;
+                        strong = true;
+                    } else if r.size() == 8 && i.mnemonic() == Mnemonic::Mov && prev_imm64 {
+                        // movabs reg, imm64 hemen önce
+                        bytes = 8;
+                    }
+                }
+                _ => {}
+            }
+        } else if matches!(i.mnemonic(), Mnemonic::Xor | Mnemonic::Add | Mnemonic::Sub)
+            && i.memory_size().size() == 1
+            && (src == OpKind::Immediate8 || src == OpKind::Register)
+        {
+            // yerinde bayt çözme (döngü)
+            bytes = 1;
+            strong = true;
+        }
+        if bytes > 0 {
+            self.cur = match self.cur {
+                Some((f, l, b, s)) if k <= l + 14 => Some((f, k, b + bytes, s || strong)),
+                c => {
+                    self.close(c);
+                    Some((k, k, bytes, strong))
+                }
+            };
+        }
+    }
+
+    fn close(&mut self, c: Option<(usize, usize, usize, bool)>) {
+        if let Some((f, l, b, s)) = c {
+            if b >= 10 || s {
+                self.seeds.push((f, l));
+            }
+        }
+    }
+
+    fn finish(mut self) -> Vec<(usize, usize)> {
+        let c = self.cur.take();
+        self.close(c);
+        self.seeds
+    }
+}
+
 /// Dosyadaki kodu tarar, string kuran / çözen bölümleri sanal olarak yürütür ve çözülen
 /// metinleri `emit`e verir (metin, kodun RVA'sı).
 pub fn decrypt_strings(d: &[u8], pe: &PeInfo, budget: u64, emit: &mut dyn FnMut(&[u8], u32)) -> EmuStats {
@@ -951,7 +1030,10 @@ pub fn decrypt_strings(d: &[u8], pe: &PeInfo, budget: u64, emit: &mut dyn FnMut(
     };
     // Kod bölümlerini çöz
     let mut code_ranges: Vec<(u64, u64)> = Vec::new();
-    let mut instrs: Vec<Instruction> = Vec::new();
+    // Komutların kendisi saklanmaz (büyük programlarda yüzlerce MB tutar): yalnızca başlangıç adresleri (RVA)
+    // tutulur, komut gerektiğinde aynı bayttan yeniden çözülür.
+    let mut starts: Vec<u32> = Vec::new();
+    let mut scan = SeedScan::default();
     for s in &pe.secs {
         if s.chars & 0x2000_0000 == 0 {
             continue;
@@ -967,89 +1049,44 @@ pub fn decrypt_strings(d: &[u8], pe: &PeInfo, budget: u64, emit: &mut dyn FnMut(
         let mut ins = Instruction::default();
         while dec.can_decode() {
             dec.decode_out(&mut ins);
-            instrs.push(ins);
-            if instrs.len() > 12_000_000 {
+            scan.feed(starts.len(), &ins);
+            starts.push((ins.ip() - pe.image_base) as u32);
+            if starts.len() > 12_000_000 {
                 break;
             }
         }
     }
-    if instrs.is_empty() {
+    if starts.is_empty() {
         return st;
     }
-    let mut at: HashMap<u64, u32> = HashMap::with_capacity(instrs.len());
-    for (k, i) in instrs.iter().enumerate() {
-        at.insert(i.ip(), k as u32);
-    }
+    // Bölümler üst üste binmiyorsa adresler artandır ve ikili arama yeter; bozuk dosyada tabloya düşülür.
+    let table: Option<HashMap<u32, u32>> =
+        (!starts.is_sorted_by(|a, b| a < b)).then(|| starts.iter().enumerate().map(|(k, &r)| (r, k as u32)).collect());
+    // `near`: bir önceki komutun sırası; akış çoğunlukla bir sonrakine geçer.
+    let find = |ip: u64, near: usize| -> Option<usize> {
+        let r = u32::try_from(ip.checked_sub(pe.image_base)?).ok()?;
+        if let Some(t) = &table {
+            return t.get(&r).map(|&k| k as usize);
+        }
+        if starts.get(near + 1) == Some(&r) {
+            return Some(near + 1);
+        }
+        starts.binary_search(&r).ok()
+    };
+    let decode = |k: usize| -> Instruction {
+        let ip = pe.image_base + starts[k] as u64;
+        // Üst üste binen bölümlerde komut, sırasının ait olduğu bölümün baytlarıyla çözülmüştü; son bölüm kazanır.
+        let end = code_ranges
+            .iter()
+            .rev()
+            .find(|&&(s, e)| ip >= s && ip < e)
+            .map_or(ip, |r| r.1);
+        let (a, b) = ((ip - pe.image_base) as usize, (end - pe.image_base) as usize);
+        Decoder::with_ip(64, &image[a..b], ip, DecoderOptions::NONE).decode()
+    };
     let in_code = |a: u64| code_ranges.iter().any(|&(s, e)| a >= s && a < e);
 
-    // Tohumlar: yığına sabit veri yazan küme ya da bellekte yerinde XOR/ADD/SUB çözme.
-    let is_stack = |i: &Instruction| {
-        matches!(i.memory_base(), Register::RSP | Register::RBP) && i.memory_index() == Register::None
-    };
-    let mut seeds: Vec<(usize, usize)> = Vec::new(); // (ilk, son) komut indeksi
-    let mut cur: Option<(usize, usize, usize, bool)> = None; // ilk, son, sabit bayt, xmm/çözme
-    for (k, i) in instrs.iter().enumerate() {
-        let mut bytes = 0usize;
-        let mut strong = false;
-        if i.op_count() >= 2 && i.op_kind(0) == OpKind::Memory {
-            let src = i.op_kind(1);
-            if is_stack(i) {
-                match src {
-                    OpKind::Immediate8
-                    | OpKind::Immediate16
-                    | OpKind::Immediate32
-                    | OpKind::Immediate8to32
-                    | OpKind::Immediate32to64
-                    | OpKind::Immediate8to64 => {
-                        if i.mnemonic() == Mnemonic::Mov && i.immediate(1) != 0 {
-                            bytes = i.memory_size().size();
-                        }
-                        if matches!(i.mnemonic(), Mnemonic::Xor | Mnemonic::Add | Mnemonic::Sub) {
-                            strong = true;
-                            bytes = 1;
-                        }
-                    }
-                    OpKind::Register => {
-                        let r = i.op_register(1);
-                        if xmm(r).is_some() && i.memory_size().size() >= 8 {
-                            bytes = 8;
-                            strong = true;
-                        } else if r.size() == 8 && i.mnemonic() == Mnemonic::Mov {
-                            // movabs reg, imm64 hemen önce
-                            if k > 0 && instrs[k - 1].op_kind(1) == OpKind::Immediate64 {
-                                bytes = 8;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            } else if matches!(i.mnemonic(), Mnemonic::Xor | Mnemonic::Add | Mnemonic::Sub)
-                && i.memory_size().size() == 1
-                && (src == OpKind::Immediate8 || src == OpKind::Register)
-            {
-                // yerinde bayt çözme (döngü)
-                bytes = 1;
-                strong = true;
-            }
-        }
-        if bytes > 0 {
-            cur = match cur {
-                Some((f, l, b, s)) if k <= l + 14 => Some((f, k, b + bytes, s || strong)),
-                Some((f, l, b, s)) => {
-                    if b >= 10 || s {
-                        seeds.push((f, l));
-                    }
-                    Some((k, k, bytes, strong))
-                }
-                None => Some((k, k, bytes, strong)),
-            };
-        }
-    }
-    if let Some((f, l, b, s)) = cur {
-        if b >= 10 || s {
-            seeds.push((f, l));
-        }
-    }
+    let seeds = scan.finish();
     st.seeds = seeds.len();
 
     let mut seen: std::collections::HashSet<Vec<u8>> = Default::default();
@@ -1061,7 +1098,7 @@ pub fn decrypt_strings(d: &[u8], pe: &PeInfo, budget: u64, emit: &mut dyn FnMut(
         let mut s = f;
         let mut back = 0;
         while s > 0 && back < 12 {
-            let p = &instrs[s - 1];
+            let p = decode(s - 1);
             if matches!(
                 p.flow_control(),
                 FlowControl::Return | FlowControl::Interrupt | FlowControl::UnconditionalBranch
@@ -1073,7 +1110,8 @@ pub fn decrypt_strings(d: &[u8], pe: &PeInfo, budget: u64, emit: &mut dyn FnMut(
         }
         let mut c = Cpu::new();
         let mut got: Vec<Vec<u8>> = Vec::new();
-        let mut ip = instrs[s].ip();
+        let mut ip = pe.image_base + starts[s] as u64;
+        let mut near = s;
         // çağrı çerçeveleri: (giriş anındaki durum, dönüş adresi, girişteki adım)
         let mut frames: Vec<(Cpu, u64, u64)> = Vec::new();
         let mut n0 = 0usize; // derinlik-0 komut sayısı
@@ -1090,7 +1128,7 @@ pub fn decrypt_strings(d: &[u8], pe: &PeInfo, budget: u64, emit: &mut dyn FnMut(
                     continue;
                 }
             }
-            let Some(&k) = at.get(&ip) else {
+            let Some(k) = find(ip, near) else {
                 if let Some((snap, ret, _)) = frames.pop() {
                     c = snap;
                     opaque_call(&mut c);
@@ -1099,7 +1137,8 @@ pub fn decrypt_strings(d: &[u8], pe: &PeInfo, budget: u64, emit: &mut dyn FnMut(
                 }
                 break;
             };
-            let ins = instrs[k as usize];
+            near = k;
+            let ins = decode(k);
             steps += 1;
             if frames.is_empty() {
                 n0 += 1;
@@ -1147,7 +1186,7 @@ pub fn decrypt_strings(d: &[u8], pe: &PeInfo, budget: u64, emit: &mut dyn FnMut(
         }
         st.steps += steps;
         harvest(&c.mem, &mut got);
-        let rva = (instrs[f].ip() - pe.image_base) as u32;
+        let rva = starts[f];
         for g in got {
             if seen.insert(g.clone()) {
                 emit(&g, rva);

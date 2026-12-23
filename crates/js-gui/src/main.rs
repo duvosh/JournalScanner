@@ -3,18 +3,22 @@
 mod about;
 mod api;
 mod app;
+mod arayuz;
 mod crash;
-mod dash;
 mod detail;
 mod export;
-mod icons;
+mod halka;
 mod inspect_ui;
+mod kayma;
 mod model;
 mod pages;
+mod pencere;
 mod scans;
 mod shot;
+mod sonuc;
 mod theme;
 mod widgets;
+mod yazi;
 
 #[global_allocator]
 static AYIRICI: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -42,6 +46,7 @@ fn main() -> eframe::Result {
     crash::kur();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(concat!("JournalScanner v", env!("CARGO_PKG_VERSION")))
+        .with_decorations(false)
         .with_inner_size([1440.0, 860.0])
         .with_min_inner_size([880.0, 520.0]);
     if let Some(icon) = load_icon() {

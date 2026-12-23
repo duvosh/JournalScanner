@@ -357,6 +357,10 @@ impl<'a> ZipReader<'a> {
                 out.extend_from_slice(&comp[..n]);
             }
             8 => {
+                // Baştan yer ayrılır: büyürken eski ve yeni tampon birlikte bellekte durmasın. Başlıktaki boyut
+                // yalan olabilir; deflate en çok ~1032 kat açılır.
+                let hint = e.usize.min(limit).min(clen as u64 * 1032);
+                let _ = out.try_reserve_exact(hint as usize);
                 let mut ended = false;
                 let ok = inflate_raw(comp, out, limit, Some(&mut ended));
                 if !ok {

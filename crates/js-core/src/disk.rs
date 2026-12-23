@@ -1,6 +1,10 @@
 use crate::classfile::parse_class;
 use crate::data::LEGIT_AGENT_HINTS;
 use crate::jar::*;
+pub use crate::listing::DiskMode;
+use crate::listing::{
+    level, pick, stream_matters, Bulk, DirKind, Entry, KeyDirs, MftList, Pick, When, CLOUD_ONLY_ATTRS, RECENT_SECS,
+};
 use crate::rx::Rx;
 use crate::util::*;
 use crate::zipr::*;
@@ -39,6 +43,14 @@ pub struct DiskStats {
     pub skipped_sys_dirs: i64,
     pub skipped_mem: i64,
     pub skipped_loose: i64,
+    /// İçeriği okunmak üzere açılan dosyalar.
+    pub opened: i64,
+    /// Arama modunun kurallarıyla elenen (açılmayan) dosyalar.
+    pub skipped_rule: i64,
+    /// Listesi MFT'den toplu alınan birim sayısı (yönetici modu).
+    pub mft_volumes: i64,
+    /// İşi biten ve işi olan dosyalar (elenenler hariç); liste bitene kadar toplam 0.
+    pub done: i64,
     pub est_total: i64,
     pub eta_secs: f64,
 }
@@ -50,7 +62,6 @@ const MAX_DEPTH: i32 = 5;
 const MAX_LOOSE_FILES: u64 = 3_000_000;
 const MAX_ENCODED: u64 = 24 * 1024 * 1024;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-const CLOUD_ONLY_ATTRS: u32 = 0x1000 | 0x40000 | 0x400000;
 
 const ARCHIVE_EXT: &[&str] = &[".jar", ".zip", ".litemod", ".disabled", ".mrpack", ".jarx", ".mod"];
 const SCRIPT_EXT: &[&str] = &[".bat", ".cmd", ".ps1", ".vbs", ".txt"];
@@ -134,6 +145,11 @@ fn slurp_cap() -> u64 {
     CAP_SLURP.load(Ordering::Relaxed)
 }
 
+/// Büyük dosya bütçesi (adet, bayt) TÜM disk tarayıcılarının ortağıdır: genel tarama, istemci, journal ve ortam
+/// taramaları aynı anda ayrı ayrı bütçe harcarsa bellek tükenir.
+static HEAVY: Mutex<(i32, u64)> = Mutex::new((0, 0));
+static HEAVY_FREED: Condvar = Condvar::new();
+
 thread_local! {
     static MEM_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -145,7 +161,7 @@ struct MemPlan {
     total: u64,
 }
 
-fn mem_status() -> (u64, u64) {
+pub(crate) fn mem_status() -> (u64, u64) {
     #[cfg(windows)]
     {
         use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -251,29 +267,6 @@ fn ioctl(h: &VolHandle, code: u32, inp: Option<&[u8]>, out: &mut [u8]) -> bool {
     }
 }
 
-fn mft_records(letter: char) -> Option<u64> {
-    #[cfg(windows)]
-    {
-        const FSCTL_GET_NTFS_VOLUME_DATA: u32 = 0x0009_0064;
-        let h = open_volume(letter)?;
-        let mut b = [0u8; 256];
-        if !ioctl(&h, FSCTL_GET_NTFS_VOLUME_DATA, None, &mut b) {
-            return None;
-        }
-        let per = u32::from_le_bytes(b[48..52].try_into().ok()?) as u64;
-        let valid = i64::from_le_bytes(b[56..64].try_into().ok()?);
-        if per == 0 || valid <= 0 {
-            return None;
-        }
-        Some(valid as u64 / per)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = letter;
-        None
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Media {
     Unknown,
@@ -308,6 +301,11 @@ fn media_type(letter: char) -> Media {
         let _ = letter;
         Media::Unknown
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn is_hdd(letter: char) -> bool {
+    media_type(letter.to_ascii_uppercase()) == Media::Hdd
 }
 
 fn auto_workers(roots: &[String], plan: &MemPlan) -> i32 {
@@ -352,7 +350,7 @@ fn path_hash(s: &str) -> u64 {
     h
 }
 
-fn avail_phys() -> u64 {
+pub(crate) fn avail_phys() -> u64 {
     #[cfg(windows)]
     {
         use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -617,6 +615,7 @@ pub fn disk_skip_dir(dir: &str) -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct DiskResult {
     pub roots: StrList,
+    pub mode: DiskMode,
     pub stats: DiskStats,
     pub duration: f64,
     pub stopped: bool,
@@ -1773,13 +1772,90 @@ struct Item {
     path: String,
     size: u64,
     reason: String,
+    /// Büyük dosya sırası doluyken ertelendi; ilk geçişte yapılanlar tekrarlanmaz.
+    stage: Stage,
+}
+
+/// Dosya listesinden gelen iş. Milyonlarcası sırada bekleyebildiği için küçük tutulur.
+struct Listed {
+    dir: Arc<str>,
+    name: Box<str>,
+    size: u64,
+    ask: Ask,
+}
+
+/// İşçi, dosyanın içeriğini açmadan önce neye bakar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ask {
+    No,
+    /// Değişim zamanı ya da ek akış sebep oluyorsa açılır.
+    Reason,
+    /// Yalnızca ek akış sebep olur (zamanı toplu işlemden geliyor).
+    Stream,
+}
+
+/// Yalnızca üst bilgisi değişmiş dosya; kararı liste bitince verilir.
+struct Held {
+    job: Listed,
+    kind: DirKind,
+    slot: u32,
+    proof: Option<bool>,
+}
+
+/// Dosyanın hangi aşamada olduğu; sırası gelmeyen dosya sonraki aşamanın sırasına geçer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    New,
+    /// İçi analiz edilecek arşiv ya da program.
+    Archive,
+    /// Belleğe tek başına ya da birkaçı sığan büyük dosya.
+    Heavy,
 }
 
 #[derive(Default)]
 struct QState {
+    /// Yolu dışarıdan verilen dosyalar (başlatma dosyasında geçenler, `scan_paths`).
     q: VecDeque<Item>,
+    /// Listeden gelenler, önem sırasına göre (`listing::level`).
+    listed: [VecDeque<Listed>; 4],
+    /// Sırası gelmemiş büyük dosyalar: işçileri bekletip arkadaki küçük dosyaları durdurmasınlar.
+    late: VecDeque<Item>,
+    late_running: i32,
+    /// Analiz bekleyen arşiv ve programlar. İşçilerin yarısı bunlarda, yarısı küçük dosyalarda çalışır; hepsi
+    /// birden analiz izni beklerse küçük dosyalar da durur.
+    arch: VecDeque<Item>,
+    arch_running: i32,
     pending: usize,
     quit: bool,
+}
+
+impl QState {
+    /// İşçi bu aşamadaki dosyayı bıraktı.
+    fn leave(&mut self, s: Stage) {
+        match s {
+            Stage::New => {}
+            Stage::Archive => self.arch_running -= 1,
+            Stage::Heavy => self.late_running -= 1,
+        }
+    }
+    fn clear(&mut self) {
+        let n = self.q.len() + self.late.len() + self.arch.len() + self.listed.iter().map(|l| l.len()).sum::<usize>();
+        self.q.clear();
+        self.late.clear();
+        self.arch.clear();
+        self.listed.iter_mut().for_each(|l| l.clear());
+        self.pending = self.pending.saturating_sub(n);
+    }
+}
+
+/// Klasör gezen iş parçacıklarının ortak yığını. Öncelikli klasörler önce gezilir.
+#[derive(Default)]
+struct WalkState {
+    first: Vec<String>,
+    rest: Vec<String>,
+    /// Baştan sıraya konan öncelikli klasörler (küçük harfli); üstünden gelindiğinde yeniden gezilmez.
+    seeded: HashSet<String>,
+    busy: usize,
 }
 
 #[derive(Default)]
@@ -1800,6 +1876,8 @@ struct Shared {
     inflight: HashSet<String>,
     seen_paths: HashSet<u64>,
     followups: Vec<Item>,
+    held: Vec<Held>,
+    bulk: Bulk,
     loose: Vec<(String, Loose)>,
     loose_idx: HashMap<String, usize>,
     loose_bytes: u64,
@@ -1809,7 +1887,6 @@ struct Shared {
     skipped_walk: u64,
     walk_done: bool,
     extra_total: u64,
-    mft_records: u64,
     rate_ema: f64,
     last_t: f64,
     last_done: u64,
@@ -1818,6 +1895,13 @@ struct Shared {
 
 pub struct DiskScanner {
     roots: StrList,
+    mode: DiskMode,
+    bulk_is_reason: bool,
+    /// Jar'larını şu an Mod Taraması'nın analiz ettiği klasörler (küçük harfli).
+    mods_elsewhere: Vec<String>,
+    keys: KeyDirs,
+    /// Bundan sonra değişen dosya "son zamanlarda" sayılır.
+    cutoff: f64,
     progress: Option<DiskProgress>,
     on_found: Option<DiskFound>,
     stop: Arc<StopFlag>,
@@ -1827,10 +1911,7 @@ pub struct DiskScanner {
     sh: Mutex<Shared>,
     q: Mutex<QState>,
     qcv: Condvar,
-    qspace: Condvar,
     qdone: Condvar,
-    heavy: Mutex<(i32, u64)>,
-    hcv: Condvar,
     plan: MemPlan,
     last_ui: AtomicI64,
 }
@@ -1842,6 +1923,11 @@ fn re_agent() -> &'static Rx {
 fn re_addmods() -> &'static Rx {
     static R: OnceLock<Rx> = OnceLock::new();
     R.get_or_init(|| Rx::new(r#"(?:fabric|loader)\.addMods\s*=\s*"?([^"\r\n ]+)"#, Rx::I))
+}
+/// Başlatma komutundaki dosya, uzantısı ne olursa olsun.
+fn re_launched() -> &'static Rx {
+    static R: OnceLock<Rx> = OnceLock::new();
+    R.get_or_init(|| Rx::new(r#"(?:-jar\s+|-javaagent:\s*)(?:"([^"\r\n]+)"|([^\s"=]+))"#, Rx::I))
 }
 fn re_jarref() -> &'static Rx {
     static R: OnceLock<Rx> = OnceLock::new();
@@ -1886,6 +1972,11 @@ impl DiskScanner {
         }
         DiskScanner {
             roots,
+            mode: DiskMode::Everything,
+            bulk_is_reason: true,
+            mods_elsewhere: Vec::new(),
+            keys: KeyDirs::default(),
+            cutoff: now_epoch() - RECENT_SECS,
             progress,
             on_found: None,
             stop: stop.unwrap_or_else(|| Arc::new(StopFlag::new())),
@@ -1895,10 +1986,7 @@ impl DiskScanner {
             sh: Mutex::new(Shared::default()),
             q: Mutex::new(QState::default()),
             qcv: Condvar::new(),
-            qspace: Condvar::new(),
             qdone: Condvar::new(),
-            heavy: Mutex::new((0, 0)),
-            hcv: Condvar::new(),
             plan,
             last_ui: AtomicI64::new(0),
         }
@@ -1906,6 +1994,23 @@ impl DiskScanner {
 
     pub fn set_on_found(&mut self, cb: DiskFound) {
         self.on_found = Some(cb);
+    }
+
+    /// Arama modu; `run`'dan önce seçilir. Seçilmezse eleme yapılmaz (`DiskMode::Everything`).
+    pub fn set_mode(&mut self, mode: DiskMode) {
+        self.mode = mode;
+    }
+
+    /// Derin modda, toplu bir işlemin (izin düzeltme, yedekten dönme) bir anda değiştirdiği dosyalar da "son 30 günde
+    /// değişmiş" sayılsın mı. Varsayılan: sayılır, yani hiçbiri bu yüzden elenmez.
+    pub fn set_bulk_is_reason(&mut self, on: bool) {
+        self.bulk_is_reason = on;
+    }
+
+    /// Mod Taraması aynı anda bu klasörlerdeki bütün `.jar` dosyalarını (daha ayrıntılı) analiz ediyorsa burada ikinci
+    /// kez açılmazlar. Başka uzantılı dosyalar ve ek veri akışları yine burada taranır.
+    pub fn set_mods_elsewhere(&mut self, dirs: &[String]) {
+        self.mods_elsewhere = dirs.iter().map(|d| trim_seps(lowpath(d))).collect();
     }
 
     fn stopped(&self) -> bool {
@@ -1935,13 +2040,14 @@ impl DiskScanner {
             let (est, eta) = Self::estimate(&mut g, now, force);
             g.st.est_total = est;
             g.st.eta_secs = eta;
+            g.st.done = g.done as i64;
             (g.st.clone(), g.cur_dir.clone())
         };
         let _ = catch_unwind(AssertUnwindSafe(|| pr(&s, &cd)));
     }
 
     fn estimate(g: &mut Shared, now: f64, last: bool) -> (i64, f64) {
-        let done = g.done + g.skipped_walk;
+        let done = g.done;
         let dt = now - g.last_t;
         if g.last_t == 0.0 {
             g.last_t = now;
@@ -1958,17 +2064,9 @@ impl DiskScanner {
             g.last_done = done;
         }
         let files = g.st.files.max(0) as u64;
+        // Liste bitmeden kaç dosyanın açılacağı bilinmez. Elenenler ne toplama ne bitene girer.
         let total: u64 = if g.walk_done {
-            files + g.extra_total
-        } else if g.mft_records > 0 {
-            let dirs = g.st.dirs.max(0) as u64;
-            let frac = if files + dirs >= 2000 {
-                files as f64 / (files + dirs) as f64
-            } else {
-                0.85
-            };
-            let est = (g.mft_records as f64 * frac) as u64;
-            est.max(files + files / 20 + 1000) + g.extra_total
+            (files + g.extra_total).saturating_sub(g.skipped_walk)
         } else {
             0
         };
@@ -2001,9 +2099,6 @@ impl DiskScanner {
 
     fn put(&self, it: Item) {
         let mut g = lk(&self.q);
-        while g.q.len() >= 4000 && !g.quit {
-            g = self.qspace.wait(g).unwrap_or_else(|e| e.into_inner());
-        }
         g.q.push_back(it);
         g.pending += 1;
         self.qcv.notify_one();
@@ -2017,23 +2112,40 @@ impl DiskScanner {
     }
 
     fn worker(&self) {
-        #[cfg(windows)]
-        {
-            use windows::Win32::System::Threading::{
-                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-            };
-            // SAFETY: geçerli iş parçacığı sözde tanıtıcısı.
-            unsafe {
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
+        enum Job {
+            Known(Item),
+            Listed(Listed),
         }
         loop {
+            crate::load::file_worker();
             let it = {
                 let mut g = lk(&self.q);
                 loop {
+                    if self.stopped() {
+                        g.clear();
+                        if g.pending == 0 {
+                            self.qdone.notify_all();
+                        }
+                    }
+                    if g.late_running < self.plan.max_heavy {
+                        if let Some(it) = g.late.pop_front() {
+                            g.late_running += 1;
+                            break Some(Job::Known(it));
+                        }
+                    }
+                    if g.arch_running < (self.workers / 2).max(1)
+                        || (g.q.is_empty() && g.listed.iter().all(VecDeque::is_empty))
+                    {
+                        if let Some(it) = g.arch.pop_front() {
+                            g.arch_running += 1;
+                            break Some(Job::Known(it));
+                        }
+                    }
                     if let Some(it) = g.q.pop_front() {
-                        self.qspace.notify_one();
-                        break Some(it);
+                        break Some(Job::Known(it));
+                    }
+                    if let Some(l) = g.listed.iter_mut().find_map(|l| l.pop_front()) {
+                        break Some(Job::Listed(l));
                     }
                     if g.quit {
                         break None;
@@ -2041,15 +2153,40 @@ impl DiskScanner {
                     g = self.qcv.wait(g).unwrap_or_else(|e| e.into_inner());
                 }
             };
-            let Some(it) = it else {
-                return;
+            let (it, ask) = match it {
+                None => return,
+                Some(Job::Known(it)) => (it, Ask::No),
+                Some(Job::Listed(l)) => (
+                    Item {
+                        path: path_join(&l.dir, &l.name),
+                        size: l.size,
+                        reason: String::new(),
+                        stage: Stage::New,
+                    },
+                    l.ask,
+                ),
             };
-            if !self.stopped() {
-                let _ = catch_unwind(AssertUnwindSafe(|| self.check_file(&it)));
+            let stage = it.stage;
+            if !self.stopped() && (ask == Ask::No || self.has_reason(&it.path, ask == Ask::Reason)) {
+                let next = catch_unwind(AssertUnwindSafe(|| self.check_file(&it))).unwrap_or(None);
+                if let Some(next) = next {
+                    // Hâlâ bekleyen iş sayılır (pending / done değişmez).
+                    let mut g = lk(&self.q);
+                    g.leave(stage);
+                    let it = Item { stage: next, ..it };
+                    match next {
+                        Stage::Heavy => g.late.push_back(it),
+                        _ => g.arch.push_back(it),
+                    }
+                    drop(g);
+                    self.qcv.notify_one();
+                    continue;
+                }
             }
             lk(&self.sh).done += 1;
             self.ui(false);
             let mut g = lk(&self.q);
+            g.leave(stage);
             g.pending = g.pending.saturating_sub(1);
             if g.pending == 0 {
                 self.qdone.notify_all();
@@ -2070,14 +2207,18 @@ impl DiskScanner {
                 let mut g = lk(&self.q);
                 g.quit = true;
                 if self.stopped() {
-                    let n = g.q.len();
-                    g.pending = g.pending.saturating_sub(n);
-                    g.q.clear();
+                    g.clear();
                 }
             }
             self.qcv.notify_all();
-            self.qspace.notify_all();
         });
+    }
+
+    /// Büyük dosya için şimdi yer var mı (bekletmez). Bütçeye hiç sığmayan dosya da "var" sayılır: onu
+    /// heavy_acquire geri çevirir.
+    fn heavy_free(&self, need: u64) -> bool {
+        let g = lk(&HEAVY);
+        need > self.plan.budget || (g.0 < self.plan.max_heavy && (g.0 == 0 || g.1 + need <= self.plan.budget))
     }
 
     fn heavy_acquire(&self, need: u64) -> bool {
@@ -2085,13 +2226,12 @@ impl DiskScanner {
             return false;
         }
         {
-            let mut g = lk(&self.heavy);
+            let mut g = lk(&HEAVY);
             while g.0 >= self.plan.max_heavy || (g.0 > 0 && g.1 + need > self.plan.budget) {
                 if self.stopped() {
                     return false;
                 }
-                g = self
-                    .hcv
+                g = HEAVY_FREED
                     .wait_timeout(g, Duration::from_millis(200))
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
@@ -2114,11 +2254,11 @@ impl DiskScanner {
 
     fn heavy_release(&self, need: u64) {
         {
-            let mut g = lk(&self.heavy);
+            let mut g = lk(&HEAVY);
             g.0 -= 1;
             g.1 = g.1.saturating_sub(need);
         }
-        self.hcv.notify_all();
+        HEAVY_FREED.notify_all();
     }
 
     fn rd(&self, p: &str, limit: i64, off: i64) -> Option<Bytes> {
@@ -2129,67 +2269,362 @@ impl DiskScanner {
         d
     }
 
-    fn walk(&self) {
-        let mut stack: Vec<String> = self.roots.clone();
-        while !stack.is_empty() && !self.stopped() {
-            let Some(d) = stack.pop() else {
-                break;
-            };
-            if self.excluded(&d) {
-                continue;
-            }
-            {
-                let mut g = lk(&self.sh);
-                g.cur_dir = d.clone();
-                g.st.dirs += 1;
-            }
-            let mut ents: Vec<DirEntry> = Vec::new();
-            if !list_dir(&d, &mut ents) {
+    /// Yalnızca sebep varsa açılacak dosyanın sebebi var mı. İçerik okunmaz.
+    fn has_reason(&self, path: &str, time_counts: bool) -> bool {
+        let yes = match probe_file(path) {
+            Some(p) => stream_matters(p.max_stream) || (time_counts && (p.ctime == 0.0 || p.ctime >= self.cutoff)),
+            None => {
                 lk(&self.sh).st.denied += 1;
+                return false;
+            }
+        };
+        if !yes {
+            lk(&self.sh).st.skipped_rule += 1;
+        }
+        yes
+    }
+
+    /// Klasör taransın mı. `pruned`: üstü zaten atlanmış; yalnızca istisna klasörler (Windows\Temp) kurtulur.
+    fn wanted_dir(&self, dir: &str, pruned: bool) -> bool {
+        if pruned && !skip_rules().keep.contains(&trim_seps(lowpath(dir))) {
+            return false;
+        }
+        !self.excluded(dir) && !disk_skip_dir(dir)
+    }
+
+    /// Bir klasörün dosyalarını arama moduna göre eler ve sıraya koyar.
+    fn offer(&self, dir: &Arc<str>, kind: DirKind, files: &mut dyn Iterator<Item = Entry>) {
+        let mut st = DiskStats::default();
+        let mut skipped = 0;
+        let mut jobs: Vec<(usize, Listed)> = Vec::new();
+        let mut held: Vec<Held> = Vec::new();
+        let mut bulk = Bulk::default();
+        for e in files {
+            st.files += 1;
+            if e.attrs & CLOUD_ONLY_ATTRS != 0 {
+                st.cloud += 1;
+                skipped += 1;
                 continue;
             }
-            for e in &ents {
-                if self.stopped() {
-                    break;
-                }
-                if e.is_link {
-                    continue;
-                }
-                if e.is_dir {
-                    if e.attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                        continue;
-                    }
-                    if disk_skip_dir(&e.path) {
-                        lk(&self.sh).st.skipped_sys_dirs += 1;
-                        stack.extend(disk_skip_keep_under(&e.path));
-                        continue;
-                    }
-                    stack.push(e.path.clone());
-                    continue;
-                }
-                if !e.is_file {
-                    continue;
-                }
-                {
-                    let mut g = lk(&self.sh);
-                    g.st.files += 1;
-                    if e.attrs & CLOUD_ONLY_ATTRS != 0 {
-                        g.st.cloud += 1;
-                        g.skipped_walk += 1;
-                        continue;
-                    }
-                    if e.size < 30 || e.size > MAX_FILE {
-                        g.skipped_walk += 1;
-                        continue;
-                    }
-                }
-                self.put(Item {
-                    path: e.path.clone(),
-                    size: e.size,
-                    reason: String::new(),
-                });
+            if e.size < 30 || e.size > MAX_FILE {
+                skipped += 1;
+                continue;
             }
+            bulk.add(e.when);
+            let job = |ask| Listed {
+                dir: dir.clone(),
+                name: e.name.into(),
+                size: e.size,
+                ask,
+            };
+            // Toplu bir işlem mi, tek dosya mı: liste bitmeden bilinmez.
+            if let (When::MetaOnly(slot), false, false) =
+                (e.when, kind.mc && self.mode != DiskMode::Quick, e.proof == Some(true))
+            {
+                held.push(Held {
+                    job: job(Ask::No),
+                    kind,
+                    slot,
+                    proof: e.proof,
+                });
+                continue;
+            }
+            let recent = e.when != When::Old;
+            match self.decide(e.name, e.size, kind, (recent, false), e.proof) {
+                Some(ask) => jobs.push((level(kind, recent), job(ask))),
+                None => {
+                    st.skipped_rule += 1;
+                    skipped += 1;
+                }
+            }
+        }
+        {
+            let mut g = lk(&self.sh);
+            g.st.files += st.files;
+            g.st.cloud += st.cloud;
+            g.st.skipped_rule += st.skipped_rule;
+            g.skipped_walk += skipped;
+            g.bulk.merge(bulk);
+            g.held.append(&mut held);
+        }
+        self.push_listed(jobs);
+    }
+
+    /// Dosya sıraya girsin mi (None: elendi) ve açmadan önce ne sorulsun.
+    fn decide(
+        &self,
+        name: &str,
+        size: u64,
+        kind: DirKind,
+        (recent, renamed): (bool, bool),
+        proof: Option<bool>,
+    ) -> Option<Ask> {
+        let reason = recent || proof == Some(true);
+        if self.mode == DiskMode::Quick && !kind.mc && !kind.key && !reason {
+            return None;
+        }
+        match pick(self.mode, name, size, kind) {
+            Pick::Open => Some(Ask::No),
+            Pick::Changed if renamed || proof == Some(true) => Some(Ask::No),
+            Pick::New if reason => Some(Ask::No),
+            Pick::Proof if proof == Some(true) => Some(Ask::No),
+            Pick::Ask if reason => Some(Ask::No),
+            Pick::Ask if proof.is_none() => Some(Ask::Reason),
+            _ => None,
+        }
+    }
+
+    /// Yalnızca üst bilgisi değişmiş dosyalar: liste bitince toplu işlem olanlar ayrılır, kalanlar "adı değişmiş
+    /// olabilir" diye öne alınır.
+    fn release_held(&self) {
+        let (held, bulk) = {
+            let mut g = lk(&self.sh);
+            (std::mem::take(&mut g.held), std::mem::take(&mut g.bulk))
+        };
+        let mut skipped = 0;
+        let mut jobs = Vec::with_capacity(held.len());
+        for h in held {
+            let mass = bulk.is(h.slot);
+            let recent = !mass || (self.bulk_is_reason && self.mode != DiskMode::Quick);
+            match self.decide(&h.job.name, h.job.size, h.kind, (recent, !mass), h.proof) {
+                Some(ask) => {
+                    // Toplu işlemin zamanı dosyada da "son 30 gün" görünür; o zaman yalnızca ek akışa bakılır.
+                    let ask = if ask == Ask::Reason { Ask::Stream } else { ask };
+                    jobs.push((level(h.kind, !mass), Listed { ask, ..h.job }));
+                }
+                None => skipped += 1,
+            }
+        }
+        {
+            let mut g = lk(&self.sh);
+            g.st.skipped_rule += skipped;
+            g.skipped_walk += skipped as u64;
+        }
+        self.push_listed(jobs);
+    }
+
+    fn push_listed(&self, jobs: Vec<(usize, Listed)>) {
+        if jobs.is_empty() {
+            return;
+        }
+        let n = jobs.len();
+        let mut g = lk(&self.q);
+        g.pending += n;
+        for (l, j) in jobs {
+            g.listed[l].push_back(j);
+        }
+        drop(g);
+        if n == 1 {
+            self.qcv.notify_one();
+        } else {
+            self.qcv.notify_all();
+        }
+    }
+
+    /// Köklerdeki dosyaları listeler: yönetici modunda birimin tamamı MFT'den, kalanı klasör klasör.
+    fn list_files(&self) {
+        let mut ws = WalkState::default();
+        for r in &self.roots {
+            let done = volume_letter(r).is_some_and(|l| self.list_mft(l));
+            if !done {
+                ws.rest.push(r.clone());
+            }
+        }
+        // Öncelikli klasörler: Hızlı'da her zaman, ötekilerde gezilecek bir kökün altındaysa.
+        for k in self.keys.paths.iter().rev() {
+            let low = trim_seps(lowpath(k));
+            let inside = |r: &String| under(&low, lowpath(r).trim_end_matches('\\'));
+            let listed = self.roots.iter().any(inside) && !ws.rest.iter().any(inside);
+            let reach = ws.rest.iter().any(inside) || (self.mode == DiskMode::Quick && !listed);
+            // Atlanan bir klasörün altındaysa kökten yürüyen de oraya giremezdi.
+            if reach && self.wanted_dir(k, false) && ws.seeded.insert(low) {
+                ws.first.push(k.clone());
+            }
+        }
+        // Kökün kendisi öncelikliyse ikinci kez gezilmez.
+        let WalkState { rest, seeded, .. } = &mut ws;
+        rest.retain(|r| !seeded.contains(&trim_seps(lowpath(r))));
+        if ws.first.is_empty() && ws.rest.is_empty() {
+            return;
+        }
+        let state = Mutex::new(ws);
+        let cv = Condvar::new();
+        std::thread::scope(|sc| {
+            for _ in 0..self.workers.clamp(1, 4) {
+                sc.spawn(|| self.walk(&state, &cv));
+            }
+        });
+    }
+
+    fn walk(&self, state: &Mutex<WalkState>, cv: &Condvar) {
+        loop {
+            crate::load::file_worker();
+            let (d, seed) = {
+                let mut g = lk(state);
+                loop {
+                    if self.stopped() {
+                        cv.notify_all();
+                        return;
+                    }
+                    let first = g.first.pop();
+                    let seed = first.is_some();
+                    if let Some(d) = first.or_else(|| g.rest.pop()) {
+                        g.busy += 1;
+                        break (d, seed);
+                    }
+                    if g.busy == 0 {
+                        cv.notify_all();
+                        return;
+                    }
+                    g = cv
+                        .wait_timeout(g, Duration::from_millis(100))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+            };
+            let subs = catch_unwind(AssertUnwindSafe(|| self.walk_dir(&d))).unwrap_or_default();
+            let mut g = lk(state);
+            for s in subs {
+                if !g.seeded.is_empty() && g.seeded.contains(&trim_seps(lowpath(&s))) {
+                    continue;
+                }
+                // Öncelikli klasörün altı da önceliklidir.
+                if seed {
+                    g.first.push(s);
+                } else {
+                    g.rest.push(s);
+                }
+            }
+            g.busy -= 1;
+            drop(g);
+            cv.notify_all();
             self.ui(false);
+        }
+    }
+
+    /// Bir klasörün dosyalarını sıraya koyar, gezilecek alt klasörlerini döner.
+    fn walk_dir(&self, d: &str) -> Vec<String> {
+        let mut subs = Vec::new();
+        if self.excluded(d) {
+            return subs;
+        }
+        {
+            let mut g = lk(&self.sh);
+            g.cur_dir = d.to_string();
+            g.st.dirs += 1;
+        }
+        let mut ents: Vec<DirEntry> = Vec::new();
+        if !list_dir_full(d, &mut ents) {
+            lk(&self.sh).st.denied += 1;
+            return subs;
+        }
+        for e in ents.iter().filter(|e| e.is_dir && !e.is_link && !e.reparse) {
+            if disk_skip_dir(&e.path) {
+                lk(&self.sh).st.skipped_sys_dirs += 1;
+                subs.extend(disk_skip_keep_under(&e.path));
+            } else {
+                subs.push(e.path.clone());
+            }
+        }
+        let kind = DirKind::of(&lowpath(d), &self.keys);
+        self.offer(
+            &d.into(),
+            kind,
+            &mut ents.iter().filter(|e| e.is_file && !e.is_link).map(|e| Entry {
+                name: &e.name,
+                size: e.size,
+                attrs: e.attrs,
+                when: When::of(e.ctime, e.btime, e.mtime, self.cutoff),
+                proof: None,
+            }),
+        );
+        subs
+    }
+
+    /// Birimin bütün dosya listesini MFT'den alır. false: yetki yok, NTFS değil ya da liste güvenilir değil.
+    fn list_mft(&self, letter: char) -> bool {
+        #[cfg(windows)]
+        {
+            crate::load::file_worker();
+            let Ok(vol) = crate::ntfs::Vol::open(letter) else {
+                return false;
+            };
+            lk(&self.sh).cur_dir = format!("{}: dosya listesi okunuyor", letter);
+            self.ui(true);
+            let renamed = if self.mode == DiskMode::Everything {
+                HashSet::new()
+            } else {
+                crate::journal::usn_ext_changed(letter)
+            };
+            let list = catch_unwind(AssertUnwindSafe(|| {
+                MftList::build(
+                    letter,
+                    &mut |f| vol.for_each_rec(&|| self.stopped(), f),
+                    self.cutoff,
+                    &renamed,
+                )
+            }));
+            let Ok(list) = list else {
+                return false;
+            };
+            if self.stopped() {
+                return true;
+            }
+            let keep = |p: &str, pruned: bool| self.wanted_dir(p, pruned);
+            if !list.agrees(&keep, &self.keys) {
+                return false;
+            }
+            let mut n = 0u32;
+            let (dirs, skipped) = list.each(&keep, &self.keys, &mut |dir, kind, e| {
+                if !self.stopped() {
+                    self.offer(dir, kind, &mut std::iter::once(e));
+                    n += 1;
+                    if n.is_multiple_of(4096) {
+                        self.ui(false);
+                    }
+                }
+            });
+            let mut g = lk(&self.sh);
+            g.st.dirs += dirs;
+            g.st.skipped_sys_dirs += skipped;
+            g.st.mft_volumes += 1;
+            true
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = letter;
+            false
+        }
+    }
+
+    /// Çalışan Java programlarının komut satırında geçen dosyalar: adı ve boyutu ne olursa olsun açılır.
+    fn add_running_java(&self) {
+        let mut seen: HashSet<String> = HashSet::new();
+        for p in crate::procs::list_processes() {
+            if !starts(&py_lower(&p.name), "java") {
+                continue;
+            }
+            for a in crate::client::split_cmdline(&p.cmdline) {
+                for part in a.split(';') {
+                    // -javaagent:yol=seçenek, -Dfabric.addMods=yol
+                    let tail = part.strip_prefix("-javaagent:").unwrap_or(part);
+                    for c in [
+                        tail,
+                        tail.split('=').next().unwrap_or(""),
+                        tail.rsplit('=').next().unwrap_or(""),
+                    ] {
+                        if path_isabs(c) && is_file(c) && seen.insert(path_normcase(c)) {
+                            lk(&self.sh).extra_total += 1;
+                            self.put(Item {
+                                path: c.to_string(),
+                                size: file_size(c).unwrap_or(0).min(MAX_FILE),
+                                reason: String::new(),
+                                stage: Stage::New,
+                            });
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2244,17 +2679,18 @@ impl DiskScanner {
         }
     }
 
-    fn check_file(&self, it: &Item) {
+    /// false: büyük dosya sırası dolu, dosya ertelenmeli.
+    fn check_file(&self, it: &Item) -> Option<Stage> {
         let path = it.path.as_str();
         let size = it.size;
         let mut reason = it.reason.clone();
         if self.excluded(path) {
-            return;
+            return None;
         }
-        {
+        if it.stage == Stage::New {
             let mut g = lk(&self.sh);
             if !g.seen_paths.insert(path_hash(&path_normcase(path))) {
-                return;
+                return None;
             }
         }
         let low = py_lower(path);
@@ -2263,6 +2699,9 @@ impl DiskScanner {
         let mut head: Bytes = Vec::new();
         let mut tail: Bytes = Vec::new();
         let mut streams: Vec<(String, i64)> = Vec::new();
+        if it.stage == Stage::New {
+            lk(&self.sh).st.opened += 1;
+        }
         if !read_head_tail_streams(
             path,
             512,
@@ -2272,10 +2711,10 @@ impl DiskScanner {
             &mut streams,
         ) {
             lk(&self.sh).st.denied += 1;
-            return;
+            return None;
         }
         #[cfg(windows)]
-        if !streams.is_empty() {
+        if !streams.is_empty() && it.stage == Stage::New {
             let _ = catch_unwind(AssertUnwindSafe(|| self.scan_ads(path, &streams)));
         }
         if head.starts_with(b"PK\x03\x04") {
@@ -2291,6 +2730,16 @@ impl DiskScanner {
         let big_plain = kind.is_empty() && size >= HEAVY_BYTES && !tail_pk;
         let container = compressed || kind == "rar" || kind == "libarch" || kind == "7z" || kind == "tar";
         let heavy = (size >= HEAVY_BYTES && !big_plain) || container; // küçük ama aşırı sıkıştırılmış arşiv (bomba) de belleği şişirebilir
+        let analysis = !kind.is_empty() || tail_pk || head.starts_with(b"MZ");
+        if analysis && ends(&low, ".jar") && !self.mods_elsewhere.is_empty() {
+            let p = lowpath(path);
+            if self.mods_elsewhere.iter().any(|d| under(&p, d)) {
+                return None;
+            }
+        }
+        if analysis && it.stage == Stage::New {
+            return Some(Stage::Archive);
+        }
         let mut hold = HeavyHold {
             s: self,
             on: false,
@@ -2303,14 +2752,28 @@ impl DiskScanner {
                 size.min(MAX_FILE) * 2
             } + (64 << 20);
             hold.need = need;
+            if it.stage != Stage::Heavy && !self.heavy_free(need) {
+                return Some(Stage::Heavy);
+            }
             if !self.heavy_acquire(need) {
                 if !self.stopped() {
                     lk(&self.sh).st.skipped_mem += 1;
                 }
-                return;
+                return None;
             }
             hold.on = true;
         }
+        // Büyük dosya sırasından SONRA alınır; ters sıra iki sırayı birbirine kilitlerdi.
+        let _permit = analysis.then(|| {
+            crate::load::permit(if hold.on {
+                hold.need
+            } else {
+                match kind {
+                    "zip" => (size * 17 + (8 << 20)).min(crate::load::jar_cost(size)),
+                    _ => size * 4 + (8 << 20),
+                }
+            })
+        });
         if kind == "rar" || kind == "libarch" {
             if let Some(exp) = expected_ext(kind) {
                 if !ends_any(&low, exp) && !(kind == "rar" && ends(&low, ".rar")) {
@@ -2327,11 +2790,11 @@ impl DiskScanner {
                 }
             }
             self.open_container(path, &[], path, 0, &reason);
-            return;
+            return None;
         }
         if kind == "class" {
             self.add_loose(path, None, path, &reason, false);
-            return;
+            return None;
         }
         if !kind.is_empty() {
             if let Some(exp) = expected_ext(kind) {
@@ -2354,7 +2817,7 @@ impl DiskScanner {
                 let mut pk: Bytes = Vec::new();
                 match first {
                     Some(f) if !f.is_empty() && peek_decompress(kind, &f, &mut pk) && !sniff_kind(&pk).is_empty() => {}
-                    _ => return,
+                    _ => return None,
                 }
             }
             if let Some(data) = self.rd(path, -1, 0) {
@@ -2362,7 +2825,7 @@ impl DiskScanner {
                     self.route(path, &data, 0, &ext, &reason, path, "");
                 }
             }
-            return;
+            return None;
         }
         if memchr::memmem::find(&tail, b"PK\x05\x06").is_some()
             || (!tail.is_empty() && memchr::memmem::find(&tail, b"PK\x01\x02").is_some())
@@ -2383,7 +2846,7 @@ impl DiskScanner {
                     self.scan_pe(path, d, &ext);
                 }
             }
-            return;
+            return None;
         }
         if head.starts_with(b"MZ") && !self.system_dir(path) {
             let mut data: Option<Bytes> = None;
@@ -2404,14 +2867,14 @@ impl DiskScanner {
                     self.scan_pe(path, &d, &ext);
                 }
             }
-            return;
+            return None;
         }
         if size <= MAX_TEXT
             && !is_log_path(path)
             && (in_l(&ext, SCRIPT_EXT) || (in_l(&ext, CONFIG_EXT) && is_mc_path(path)))
         {
             self.scan_text(path);
-            return;
+            return None;
         }
         if size <= MAX_ENCODED && !is_log_path(path) && looks_encoded(&head) {
             if let Some(raw) = self.rd(path, -1, 0) {
@@ -2421,6 +2884,7 @@ impl DiskScanner {
                 }
             }
         }
+        None
     }
 
     fn scan_pe(&self, label: &str, data: &[u8], ext: &str) {
@@ -3047,8 +3511,24 @@ impl DiskScanner {
                 || ext == ".vbs"
                 || has_any(&name, LAUNCHER_FILE_HINTS));
         let base_dir = path_dirname(path);
+        let script = [".bat", ".cmd", ".ps1", ".vbs"].contains(&ext.as_str());
         for line in splitlines(&txt) {
             let ll = py_lower(&line);
+            // Eleme varken: başlatma komutunda geçen dosya, uzantısı jar olmasa da açılır.
+            if script && self.mode != DiskMode::Everything && (has(&ll, "-jar") || has(&ll, "-javaagent")) {
+                re_launched().finditer(line.as_bytes(), &mut |m| {
+                    let g = if m.ok(1) { m.group(1) } else { m.group(2) };
+                    let p = pystrip(&g);
+                    if !ends(&py_lower(&p), ".jar") {
+                        self.follow(
+                            &p,
+                            &base_dir,
+                            &format!("Başlatma dosyasında gösterilen dosya: {}", path),
+                        );
+                    }
+                    true
+                });
+            }
             if has(&ll, "-javaagent") && mc_ctx {
                 re_agent().finditer(line.as_bytes(), &mut |m| {
                     let agent = pystrip(&m.group(1));
@@ -3109,6 +3589,7 @@ impl DiskScanner {
                 path: p.clone(),
                 size: sz.unwrap_or(0),
                 reason: reason.to_string(),
+                stage: Stage::New,
             });
         } else if is_dir(&p) {
             walk_files(
@@ -3119,6 +3600,7 @@ impl DiskScanner {
                             path: fp.to_string(),
                             size: sz,
                             reason: reason.to_string(),
+                            stage: Stage::New,
                         });
                     }
                 },
@@ -3126,20 +3608,6 @@ impl DiskScanner {
             );
         }
         lk(&self.sh).followups.extend(add);
-    }
-
-    fn init_estimate(&self, t0: f64) {
-        let mut mft: u64 = 0;
-        let mut ok = !self.roots.is_empty();
-        for r in &self.roots {
-            match volume_letter(r).and_then(mft_records) {
-                Some(n) => mft += n,
-                None => ok = false,
-            }
-        }
-        let mut g = lk(&self.sh);
-        g.t_start = t0;
-        g.mft_records = if ok { mft } else { 0 };
     }
 
     fn snapshot(&self) -> (DiskStats, Vec<ResultP>) {
@@ -3150,9 +3618,14 @@ impl DiskScanner {
 
     pub fn run(&mut self) -> DiskResult {
         let t0 = now_epoch();
-        self.init_estimate(t0);
+        self.keys = KeyDirs::find();
+        lk(&self.sh).t_start = t0;
         self.with_workers(|| {
-            self.walk();
+            if self.mode != DiskMode::Everything {
+                self.add_running_java();
+            }
+            self.list_files();
+            self.release_held();
             lk(&self.sh).walk_done = true;
             self.ui(true);
             self.wait_idle();
@@ -3178,6 +3651,7 @@ impl DiskScanner {
         let (st, mut results) = self.snapshot();
         let mut r = DiskResult {
             roots: self.roots.clone(),
+            mode: self.mode,
             stats: st,
             duration: now_epoch() - t0,
             stopped: self.stopped(),
@@ -3191,7 +3665,7 @@ impl DiskScanner {
 
     pub fn scan_paths(&mut self, paths: &[String], reason: &str) -> DiskResult {
         let t0 = now_epoch();
-        self.init_estimate(t0);
+        lk(&self.sh).t_start = t0;
         self.with_workers(|| {
             for p in paths {
                 let Some(sz) = file_size(p) else {
@@ -3203,6 +3677,7 @@ impl DiskScanner {
                         path: p.clone(),
                         size: sz,
                         reason: reason.to_string(),
+                        stage: Stage::New,
                     });
                 }
             }
@@ -3442,6 +3917,164 @@ mod tests {
         let _ = collect(b"\x04\x22\x4d\x18 garbage garbage");
         let _ = collect(b"!<arch>\nxx");
         let _ = collect(b"070701zzzz");
+    }
+
+    /// Klasördeki dosyaların hangileri açılır (bulgu değil, yalnızca eleme denenir).
+    #[cfg(windows)]
+    fn opened(mode: DiskMode, root: &str) -> DiskStats {
+        let mut ds = DiskScanner::new(vec![root.to_string()], None, None, 2, Vec::new());
+        ds.set_mode(mode);
+        // Bilgisayardaki gerçek Minecraft / İndirilenler klasörleri teste karışmasın.
+        ds.with_workers(|| {
+            ds.list_files();
+            ds.release_held();
+            ds.wait_idle();
+        });
+        ds.snapshot().0
+    }
+
+    #[cfg(windows)]
+    fn set_old(p: &str, days: f64, ctime_days: f64) {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::{FileBasicInfo, SetFileInformationByHandle, FILE_BASIC_INFO};
+        let at = |d: f64| ((now_epoch() - d * 86400.0) * 1e7) as i64 + 116_444_736_000_000_000;
+        let t = at(days);
+        let bi = FILE_BASIC_INFO {
+            CreationTime: t,
+            LastAccessTime: t,
+            LastWriteTime: t,
+            ChangeTime: at(ctime_days),
+            FileAttributes: 0,
+        };
+        let f = std::fs::OpenOptions::new().access_mode(0x100).open(p).unwrap();
+        // SAFETY: tutamak açık, yapı boyutu doğru verilir.
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(f.as_raw_handle()),
+                FileBasicInfo,
+                (&raw const bi).cast(),
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn arama_modlari_eleme() {
+        let root = std::env::temp_dir().join(format!("js-mod-{}", std::process::id()));
+        let put = |rel: &str, size: usize, days: f64, ads: usize| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, vec![b' '; size]).unwrap();
+            let p = p.to_string_lossy().into_owned();
+            if ads > 0 {
+                std::fs::write(format!("{p}:x"), vec![b' '; ads]).unwrap();
+            }
+            set_old(&p, days, days);
+            p
+        };
+        // Açılanlar
+        put(r"node_modules\a.jar", 100, 90.0, 0);
+        put(r"b.mp4", 50_000, 10.0, 0);
+        put(r"c.mp4", 50_000, 90.0, 5000);
+        put(r"mods\d.png", 2000, 90.0, 0);
+        put(r"e.bin", 20_000, 90.0, 0);
+        put(r"mods\k.dat", 20_000, 90.0, 0);
+        put(r"l.bin", 20_000, 10.0, 0);
+        set_old(&put(r"adi_degisen.mp4", 50_000, 90.0, 0), 90.0, 10.0);
+        // Elenenler
+        put(r"f.mp4", 50_000, 60.0, 0);
+        put(r"g.png", 50_000, 90.0, 200);
+        put(r"h.dat", 5000, 90.0, 0);
+        put(r"node_modules\i.js", 50_000, 90.0, 0);
+        put(r"mods\j.json", 500, 1.0, 0);
+        let r = root.to_string_lossy().into_owned();
+        let deep = opened(DiskMode::Deep, &r);
+        assert_eq!((deep.files, deep.opened, deep.skipped_rule), (13, 8, 5));
+        let all = opened(DiskMode::Everything, &r);
+        assert_eq!((all.files, all.opened, all.skipped_rule), (13, 13, 0));
+        // Hızlı: k, l ve adı değişen video. Yeni inen video (b) ve mods içindeki resim (d) tek başına sebep değil.
+        let quick = opened(DiskMode::Quick, &r);
+        assert_eq!((quick.files, quick.opened, quick.skipped_rule), (13, 3, 10));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Yönetici olarak elle çalıştırılır: MFT listesi, klasör gezmeyle aynı dosyaları veriyor mu.
+    /// `cargo test -p js-core --lib yonetici_mft -- --ignored --nocapture`
+    #[test]
+    #[ignore = "yönetici yetkisi ister, bütün C: diskini listeler"]
+    #[cfg(windows)]
+    fn yonetici_mft_listesi() {
+        let list = |mft: bool| {
+            let mut ds = DiskScanner::new(vec!["C:\\".to_string()], None, None, 4, Vec::new());
+            ds.keys = KeyDirs::find();
+            let t = std::time::Instant::now();
+            if mft {
+                assert!(
+                    ds.list_mft('C'),
+                    "MFT listesi alınamadı ya da Windows'un listesiyle tutmadı"
+                );
+            } else {
+                let ws = Mutex::new(WalkState {
+                    rest: ds.roots.clone(),
+                    ..Default::default()
+                });
+                let cv = Condvar::new();
+                std::thread::scope(|sc| {
+                    for _ in 0..4 {
+                        sc.spawn(|| ds.walk(&ws, &cv));
+                    }
+                });
+            }
+            let secs = t.elapsed().as_secs_f64();
+            let mut g = lk(&ds.q);
+            let mut out: HashMap<String, u64> = HashMap::new();
+            let held = std::mem::take(&mut lk(&ds.sh).held).into_iter().map(|h| h.job);
+            for j in g.listed.iter_mut().flat_map(std::mem::take).chain(held) {
+                out.insert(path_join(&j.dir, &j.name).to_lowercase(), j.size);
+            }
+            let st = lk(&ds.sh).st.clone();
+            println!(
+                "mft={mft} {secs:.1}s dosya={} klasor={} bulut={} okunamayan={}",
+                st.files, st.dirs, st.cloud, st.denied
+            );
+            out
+        };
+        let t = std::time::Instant::now();
+        let n = crate::journal::usn_ext_changed('C').len();
+        println!("usn uzanti degisen={n} {:.1}s", t.elapsed().as_secs_f64());
+        let (m, w) = (list(true), list(false));
+        let show = |what: &str, v: Vec<&String>| {
+            println!("{what}: {}", v.len());
+            v.iter()
+                .step_by((v.len() / 15).max(1))
+                .for_each(|p| println!("    {p}"));
+        };
+        show("yalniz gezmede", w.keys().filter(|p| !m.contains_key(*p)).collect());
+        show("yalniz MFT'de", m.keys().filter(|p| !w.contains_key(*p)).collect());
+        show(
+            "boyutu farkli",
+            w.iter()
+                .filter(|(p, s)| m.get(*p).is_some_and(|x| x != *s))
+                .map(|x| x.0)
+                .collect(),
+        );
+    }
+
+    #[test]
+    fn baslatma_komutundaki_dosya() {
+        let find = |t: &str| {
+            let mut v = Vec::new();
+            re_launched().finditer(t.as_bytes(), &mut |m| {
+                v.push(if m.ok(1) { m.group(1) } else { m.group(2) });
+                true
+            });
+            v
+        };
+        assert_eq!(find(r#"java -jar "C:\a b\x.dat" -Xmx2G"#), [r"C:\a b\x.dat"]);
+        assert_eq!(find(r"javaw -javaagent:y.mp4=ac -jar z.bin"), ["y.mp4", "z.bin"]);
     }
 
     #[test]

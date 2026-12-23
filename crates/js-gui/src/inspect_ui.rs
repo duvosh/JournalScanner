@@ -6,7 +6,6 @@
 //! kanıt satırları renkli, yanında açıklaması; sağ kenarda işaretlerin haritası.
 
 use crate::api::basename;
-use crate::icons::Icon;
 use crate::theme::{self, mix, sb};
 use crate::widgets::{self, Kind};
 use egui::text::{LayoutJob, TextFormat};
@@ -139,6 +138,10 @@ pub struct InspectWin {
     show_clean: bool,
     only_marked: bool,
     scroll_to: Option<usize>,
+    /// Kod görünümünün son konumu (öğe, konum); aynı öğede kanıttan kanıta kayarak gidilir.
+    kod_yer: Option<(usize, f32)>,
+    /// Süren kayma: başlangıç, hedef, başlama anı.
+    kod_kay: Option<(f32, f32, f64)>,
     focus_line: Option<usize>,
     sel_reason: Option<usize>,
     reason_scroll: bool,
@@ -178,6 +181,8 @@ impl InspectWin {
             show_clean: false,
             only_marked: false,
             scroll_to: None,
+            kod_yer: None,
+            kod_kay: None,
             focus_line: None,
             sel_reason: None,
             reason_scroll: false,
@@ -430,7 +435,7 @@ impl InspectWin {
     pub fn show(&mut self, ctx: &egui::Context) {
         let screen = ctx.screen_rect();
         // boyut her karede ekrandan hesaplanır: içerik pencereyi büyütemez, uygulama penceresiyle birlikte ölçeklenir
-        let size = vec2((screen.width() - 72.0).max(560.0), (screen.height() - 104.0).max(360.0));
+        let size = vec2((screen.width() - 72.0).max(560.0), (screen.height() - 152.0).max(320.0));
         let mut open = self.open;
         let title = format!("Kod İnceleme — {}", basename(&self.ins.file));
         egui::Window::new(RichText::new(title).font(sb(14.0)).color(theme::TEXT))
@@ -439,7 +444,7 @@ impl InspectWin {
             .collapsible(false)
             .resizable(false)
             .fixed_size(size)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -14.0])
             .frame(
                 egui::Frame::new()
                     .fill(theme::BG)
@@ -1335,7 +1340,7 @@ impl InspectWin {
                 .and_then(|f| marks.iter().position(|&m| m == f))
                 .map(|p| (p + 1).to_string())
                 .unwrap_or_else(|| "-".into());
-            if widgets::button(ui, None, "◀ Önceki", Kind::Small).clicked() {
+            if widgets::button(ui, "◀ Önceki", Kind::Small).clicked() {
                 self.step_mark(false);
             }
             ui.label(
@@ -1343,7 +1348,7 @@ impl InspectWin {
                     .size(12.0)
                     .color(theme::SUB),
             );
-            if widgets::button(ui, None, "Sonraki ▶", Kind::Small).clicked() {
+            if widgets::button(ui, "Sonraki ▶", Kind::Small).clicked() {
                 self.step_mark(true);
             }
             ui.checkbox(
@@ -1359,7 +1364,7 @@ impl InspectWin {
                 );
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if widgets::button(ui, Some(Icon::Search), "Bul", Kind::Small).clicked() {
+                if widgets::button(ui, "Bul", Kind::Small).clicked() {
                     self.find_code();
                 }
                 let r = ui.add(
@@ -1521,7 +1526,7 @@ impl InspectWin {
             .max_width(code_w)
             .max_height(height);
         // pencerenin ilk boyut geçişinde ölçüler geçersizdir; kod alanının yüksekliği art arda karelerde
-        // değişmeyene kadar kaydırma yapılmaz. Kararlı karelerde hedef satır doğrudan ortalanır (animasyonsuz).
+        // değişmeyene kadar kaydırma yapılmaz. Yeni açılan öğede hedef satır doğrudan ortalanır, aynı öğede oraya kayılır.
         let same = height > 0.0 && (height - self.last_h).abs() < 0.5;
         self.last_h = height;
         self.stable_frames = if same { self.stable_frames.saturating_add(1) } else { 0 };
@@ -1529,7 +1534,30 @@ impl InspectWin {
         let pending = self.scroll_to;
         if let (Some(t), true) = (pending, stable) {
             let row = shown.iter().position(|&x| x >= t).unwrap_or(0);
-            sa = sa.vertical_scroll_offset((row as f32 * rh + rh / 2.0 - height / 2.0).max(0.0));
+            let en_cok = (shown.len() as f32 * rh - height).max(0.0);
+            let hedef = (row as f32 * rh + rh / 2.0 - height / 2.0).clamp(0.0, en_cok);
+            match self.kod_yer.filter(|k| k.0 == self.sel && self.scroll_tries == 0) {
+                Some((_, y)) if !crate::halka::animasyon_kapali() => {
+                    // uzak satırda yolun yalnızca son bölümü gösterilir
+                    let uzak = height * 2.5;
+                    self.kod_kay = Some((y.clamp(hedef - uzak, hedef + uzak), hedef, ui.input(|i| i.time)));
+                    self.scroll_to = None;
+                }
+                _ => sa = sa.vertical_scroll_offset(hedef),
+            }
+        }
+        if let Some((a, b, t0)) = self.kod_kay {
+            let tekerlek = ui.input(|i| i.smooth_scroll_delta.y != 0.0 || i.pointer.any_down());
+            let t = ((ui.input(|i| i.time) - t0) / 0.42) as f32;
+            if tekerlek && t > 0.1 || self.kod_yer.is_none_or(|k| k.0 != self.sel) {
+                self.kod_kay = None;
+            } else {
+                sa = sa.vertical_scroll_offset(a + (b - a) * (1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(4)));
+                if t >= 1.0 {
+                    self.kod_kay = None;
+                }
+                ui.ctx().request_repaint();
+            }
         }
         let focus = self.focus_line;
         let sel_reason = self.sel_reason;
@@ -1537,7 +1565,7 @@ impl InspectWin {
         let digits = self.view.lines.len().to_string().len().max(3);
         let gutter = 10.0 + digits as f32 * 8.0;
         let mut clicked_line: Option<usize> = None;
-        sa.show_rows(&mut cui, rh, shown.len(), |ui, range| {
+        let cikti = sa.show_rows(&mut cui, rh, shown.len(), |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for &no in &shown[range] {
                 let l = &self.view.lines[no];
@@ -1589,7 +1617,7 @@ impl InspectWin {
                 } else if is_focus {
                     p.rect_filled(rect, 0.0, theme::SELECT);
                 } else if resp.hovered() {
-                    p.rect_filled(rect, 0.0, theme::ALT_ROW);
+                    p.rect_filled(rect, 0.0, theme::SURFACE);
                 }
                 p.text(
                     pos2(rect.left() + gutter - 6.0, rect.center().y),
@@ -1615,7 +1643,10 @@ impl InspectWin {
                 }
             }
         });
-        if pending.is_some() && stable {
+        if stable {
+            self.kod_yer = Some((self.sel, cikti.state.offset.y));
+        }
+        if self.scroll_to.is_some() && stable {
             self.scroll_tries += 1;
             if self.scroll_tries >= 2 {
                 self.scroll_to = None;

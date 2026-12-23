@@ -588,6 +588,42 @@ pub fn pwstr_null() -> PWSTR {
     PWSTR::null()
 }
 
+#[link(name = "ntdll", kind = "raw-dylib")]
+extern "system" {
+    fn NtSetInformationThread(thread: HANDLE, class: i32, info: *const std::ffi::c_void, len: u32) -> i32;
+}
+
+/// Çağıran iş parçacığını arka plana alır: işlemci ve bellek önceliği oyunun ve arayüzün altına iner.
+/// Disk önceliğini çağıran seçer (`io_priority`).
+/// THREAD_MODE_BACKGROUND_BEGIN bilerek kullanılmaz: diski "çok düşük" önceliğe indirip taramayı durma
+/// noktasına getirebiliyor.
+pub fn background_thread() {
+    let mem = MEMORY_PRIORITY_INFORMATION {
+        MemoryPriority: MEMORY_PRIORITY_LOW,
+    };
+    // SAFETY: sözde tanıtıcı her zaman geçerlidir; yapılar çağrı süresince yaşar ve boyutları doğrudur.
+    unsafe {
+        let t = GetCurrentThread();
+        let _ = SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL);
+        let _ = SetThreadInformation(
+            t,
+            ThreadMemoryPriority,
+            (&raw const mem).cast(),
+            std::mem::size_of_val(&mem) as u32,
+        );
+    }
+}
+
+/// Çağıran iş parçacığının disk önceliği: düşük (başkasının işini bekletmez, ama yaklaşık 6 kat yavaştır) ya da normal.
+pub fn io_priority(low: bool) {
+    const THREAD_IO_PRIORITY: i32 = 22;
+    let v: u32 = if low { 1 } else { 2 };
+    // SAFETY: sözde tanıtıcı her zaman geçerlidir; değer çağrı süresince yaşar ve boyutu doğrudur.
+    unsafe {
+        let _ = NtSetInformationThread(GetCurrentThread(), THREAD_IO_PRIORITY, (&raw const v).cast(), 4);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -40,6 +40,8 @@ mod flow;
 #[cfg(windows)]
 mod hooks;
 #[cfg(windows)]
+mod inject;
+#[cfg(windows)]
 mod memscan;
 #[cfg(windows)]
 mod phases;

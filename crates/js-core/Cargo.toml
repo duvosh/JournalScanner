@@ -2,6 +2,7 @@
 name = "js-core"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 js-native = { workspace = true }

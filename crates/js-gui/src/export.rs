@@ -245,6 +245,29 @@ fn html(r: &Rapor<'_>) -> String {
         ayrintilar: r.ayrintilar.clone(),
         metin: r.metin.clone(),
         logo_b64: base64(include_bytes!("../assets/icon.png")),
+        yazilar: vec![
+            (
+                400,
+                false,
+                base64(include_bytes!("../assets/font/InstrumentSans-Regular.woff")),
+            ),
+            (
+                700,
+                false,
+                base64(include_bytes!("../assets/font/InstrumentSans-Bold.woff")),
+            ),
+            (
+                400,
+                true,
+                base64(include_bytes!("../assets/font/InstrumentSans-Italic.woff")),
+            ),
+            (
+                700,
+                true,
+                base64(include_bytes!("../assets/font/InstrumentSans-BoldItalic.woff")),
+            ),
+        ],
+        halka: include_str!("halka.frag").to_string(),
     };
     h::html(&rap)
 }

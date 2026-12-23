@@ -247,7 +247,7 @@ pub fn show(
                         deger(ui, "egui (OpenGL)");
                         ui.end_row();
                         anahtar(ui, "Lisans");
-                        deger(ui, "MIT");
+                        deger(ui, "GPL-3.0");
                         ui.end_row();
                         anahtar(ui, "Kaynak kod");
                         if ui

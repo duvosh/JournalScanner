@@ -83,8 +83,12 @@ pub struct Rapor {
     pub sekmeler: Vec<Sekme>,
     pub ayrintilar: Vec<Ayrinti>,
     pub metin: String,
-    /// PNG logo (base64); boşsa logo konmaz.
+    /// PNG logo (base64); boşsa simge konmaz.
     pub logo_b64: String,
+    /// Gömülecek yazı tipleri (WOFF): kalınlık, eğik mi, base64.
+    pub yazilar: Vec<(u16, bool, String)>,
+    /// Halkanın gölgelendiricisi (GLSL); boşsa halka çizilmez.
+    pub halka: String,
 }
 
 /// Raporun tamamına yazılacak en fazla kod satırı (rapor ~8 MB'ı geçmesin; Discord vb. ile gönderilebilsin).
@@ -286,6 +290,28 @@ fn karar_sinif(s: &str) -> &'static str {
     }
 }
 
+/// Kararın okunur yazılışı: "SUPHELI", "[ŞÜPHELİ]" -> "Şüpheli". Karar sözcüğü değilse olduğu gibi kalır.
+fn karar_adi(s: &str) -> &str {
+    let f: String = s
+        .trim()
+        .chars()
+        .map(|c| match c {
+            'İ' | 'ı' | 'i' => 'I',
+            'Ş' | 'ş' => 'S',
+            'Ü' | 'ü' => 'U',
+            c => c.to_ascii_uppercase(),
+        })
+        .collect();
+    match f.as_str() {
+        "KESIN HILE" | "KESIN" => "Kesin hile",
+        "YASAKLI ISLEV" | "YASAKLI" => "Yasaklı işlev",
+        "SUPHELI" => "Şüpheli",
+        "TEMIZ" => "Temiz",
+        "BILGI" => "Bilgi",
+        _ => s,
+    }
+}
+
 fn agac(satirlar: &[Satir]) -> Vec<(&Satir, usize)> {
     use std::collections::{HashMap, HashSet};
     let var: HashSet<&str> = satirlar.iter().map(|r| r.iid.as_str()).collect();
@@ -389,98 +415,11 @@ fn panel(lines: &[String]) -> Panel {
 
 // ---------------------------------------------------------------- HTML
 
-const CSS: &str = r#"
-:root{--bg:#f5f6f8;--sf:#ffffff;--sf2:#f0f2f5;--bd:#dde1e7;--tx:#1b2130;--sub:#5b6474;--faint:#8a93a3;--k:#c62828;--y:#d9480f;--s:#b7791f;--t:#2f855a;--i:#2b6cb0;--ac:#2b6cb0;
---kb:rgba(198,40,40,.10);--yb:rgba(217,72,15,.10);--sb:rgba(183,121,31,.12);--ib:rgba(43,108,176,.08);--lnk:rgba(120,90,200,.10);--code:#f8f9fb}
-@media (prefers-color-scheme:dark){:root{--bg:#12141a;--sf:#1a1d25;--sf2:#20242e;--bd:#2c313c;--tx:#e6e8ec;--sub:#a0a8b6;--faint:#7c8596;--k:#ff6b6b;--y:#ff922b;--s:#f2c94c;--t:#51cf66;--i:#74c0fc;--ac:#74c0fc;
---kb:rgba(255,107,107,.13);--yb:rgba(255,146,43,.13);--sb:rgba(242,201,76,.12);--ib:rgba(116,192,252,.10);--lnk:rgba(170,140,255,.12);--code:#161920}}
-*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.55 "Segoe UI",system-ui,sans-serif}
-a{color:var(--ac);text-decoration:none}a:hover{text-decoration:underline}
-.w{max-width:1280px;margin:0 auto;padding:24px 18px 60px}
-header{display:flex;align-items:center;gap:14px;margin-bottom:16px}header img{width:46px;height:46px}
-h1{font-size:23px;font-weight:650;margin:0}.meta{color:var(--sub);font-size:13px}
-h2{font-size:18px;font-weight:650;margin:34px 0 10px;padding-bottom:6px;border-bottom:1px solid var(--bd)}h2 small{color:var(--sub);font-weight:400;font-size:13px}
-h3{font-size:16px;margin:0}h4{font-size:14.5px;margin:22px 0 8px}
-.kart{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin:14px 0 6px}
-.c{background:var(--sf);border:1px solid var(--bd);border-radius:12px;padding:12px 14px}.c b{display:block;font-size:26px;font-weight:650}
-.c span{font-size:12px;color:var(--sub);letter-spacing:.04em}.c.k b{color:var(--k)}.c.y b{color:var(--y)}.c.s b{color:var(--s)}.c.t b{color:var(--t)}
-.genel{background:var(--sf);border:1px solid var(--bd);border-left:6px solid var(--sub);border-radius:12px;padding:14px 18px;font-size:20px;font-weight:650}
-.genel.k{border-left-color:var(--k);color:var(--k)}.genel.y{border-left-color:var(--y);color:var(--y)}.genel.s{border-left-color:var(--s);color:var(--s)}.genel.t{border-left-color:var(--t);color:var(--t)}
-.kutu{background:var(--sf);border:1px solid var(--bd);border-radius:12px;padding:14px 18px;margin:12px 0}
-.kutu p{margin:6px 0}.kutu ul{margin:6px 0;padding-left:20px}
-.lej{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:8px;margin-top:8px}
-.lej div{padding:8px 10px;border-radius:8px;background:var(--sf2);font-size:13px}
-.b{display:inline-block;padding:1px 9px;border-radius:999px;font-size:12px;font-weight:650;border:1px solid currentColor;white-space:nowrap}
-.b.k{color:var(--k)}.b.y{color:var(--y)}.b.s{color:var(--s)}.b.t{color:var(--t)}.b.i{color:var(--i)}.b.n{color:var(--sub)}
-.arac{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:20px 0 4px}
-.ara{flex:1;min-width:240px;padding:9px 12px;border:1px solid var(--bd);border-radius:8px;background:var(--sf);color:var(--tx);font:inherit}
-button{padding:8px 12px;border:1px solid var(--bd);border-radius:8px;background:var(--sf);color:var(--tx);font:inherit;cursor:pointer}button:hover{border-color:var(--ac)}
-table{width:100%;border-collapse:collapse;background:var(--sf);border:1px solid var(--bd);border-radius:10px;overflow:hidden;table-layout:fixed}
-th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--bd);vertical-align:top;overflow-wrap:anywhere}
-th{font-size:12px;color:var(--sub);font-weight:650;background:var(--sf2)}tr:last-child td{border-bottom:0}
-
-td.yol,.mono{font-family:Consolas,"Cascadia Mono",monospace;font-size:12px}td.yol{color:var(--sub)}
-tr.k td:first-child{color:var(--k);font-weight:650}tr.y td:first-child{color:var(--y);font-weight:650}tr.s td:first-child{color:var(--s)}
-.git{font-size:12px;margin-left:6px;white-space:nowrap}
-.bos{color:var(--sub);font-style:italic;padding:6px 0}
-.dosya{background:var(--sf);border:1px solid var(--bd);border-left:6px solid var(--sub);border-radius:14px;padding:16px 20px;margin:18px 0 26px}
-.dosya.k{border-left-color:var(--k)}.dosya.y{border-left-color:var(--y)}.dosya.s{border-left-color:var(--s)}
-.dbas{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.dbas .yolu{flex-basis:100%;color:var(--sub);font-family:Consolas,monospace;font-size:12px;overflow-wrap:anywhere}
-dl.kv{display:grid;grid-template-columns:150px 1fr;gap:4px 16px;margin:12px 0}dl.kv dt{color:var(--faint);font-size:13px}dl.kv dd{margin:0;overflow-wrap:anywhere}
-.madde{border:1px solid var(--bd);border-radius:10px;padding:10px 14px;margin:10px 0;background:var(--sf2)}
-.madde .mt{font-weight:650;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
-.madde dl.kv{grid-template-columns:110px 1fr;margin:8px 0 4px}
-.yer{margin:10px 0 4px;padding:8px 10px;border-radius:8px;background:var(--sf)}.yer table.kanit{margin-top:6px}
-.kanitlar{margin:6px 0 0;padding:0;list-style:none}.kanitlar li{font-family:Consolas,monospace;font-size:12px;color:var(--sub);padding:2px 0 2px 14px;position:relative;overflow-wrap:anywhere}
-.kanitlar li:before{content:"";position:absolute;left:2px;top:9px;width:5px;height:5px;border-radius:50%;background:var(--faint)}
-.kanitlar li.alt{padding-left:30px;color:var(--faint)}
-details>summary{cursor:pointer}details.teknik{margin-top:10px}details.teknik>summary{color:var(--sub);font-size:13px}
-pre.ham{background:var(--code);border:1px solid var(--bd);border-radius:10px;padding:12px;overflow:auto;font:12px/1.45 Consolas,monospace;white-space:pre-wrap;max-height:520px}
-.kodbas{margin-top:22px;padding-top:14px;border-top:1px dashed var(--bd)}
-.oge{border:1px solid var(--bd);border-radius:12px;margin:12px 0;background:var(--sf);overflow:hidden}
-.oge>summary{list-style:none;padding:10px 14px;display:flex;gap:10px;align-items:center;flex-wrap:wrap;background:var(--sf2)}
-.oge>summary::-webkit-details-marker{display:none}.oge>summary:before{content:"\25B6";font-size:10px;color:var(--faint);transition:transform .15s}
-.oge[open]>summary:before{transform:rotate(90deg)}
-.oge .ic{padding:12px 16px}.oge .ad{font-family:Consolas,monospace;font-size:13px;font-weight:650;overflow-wrap:anywhere}
-.etiketler{color:var(--sub);font-size:12.5px}
-.grup{border-left:4px solid var(--sub);padding:6px 0 6px 12px;margin:12px 0}
-.grup.k{border-left-color:var(--k)}.grup.y{border-left-color:var(--y)}.grup.s{border-left-color:var(--s)}.grup.i{border-left-color:var(--i)}
-.grup .gt{font-weight:650;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
-.grup p{margin:4px 0}.grup .ne{color:var(--sub)}
-table.kanit{margin-top:8px;font-size:12.5px}
-.baglar{margin:8px 0;padding-left:18px;color:var(--sub);font-size:13px}
-.kod{background:var(--code);border:1px solid var(--bd);border-radius:10px;margin-top:10px;overflow:auto;max-height:760px;font:12px/1.5 Consolas,"Cascadia Mono",monospace}
-.kod .l{display:grid;grid-template-columns:54px 1fr;white-space:pre}.kod .l>span:first-child{color:var(--faint);text-align:right;padding-right:12px;user-select:none;border-right:1px solid var(--bd)}
-.kod .l>span:last-child{padding-left:10px}
-.kod .l.k{background:var(--kb)}.kod .l.y{background:var(--yb)}.kod .l.s{background:var(--sb)}.kod .l.i{background:var(--ib)}.kod .l.bag{background:var(--lnk)}
-.kod .l.k>span:first-child{color:var(--k);font-weight:700}.kod .l.y>span:first-child{color:var(--y);font-weight:700}.kod .l.s>span:first-child{color:var(--s);font-weight:700}
-.kod .l:target{outline:2px solid var(--ac);outline-offset:-2px}
-.kod .not{white-space:normal;font-family:"Segoe UI",system-ui,sans-serif;font-size:12px;padding:2px 10px 6px 66px;color:var(--sub)}
-.kod .not.k{color:var(--k)}.kod .not.y{color:var(--y)}.kod .not.s{color:var(--s)}
-.kod .bosluk{color:var(--faint);padding:2px 0 2px 66px;font-style:italic;background:var(--sf2)}
-.kod .Header{font-weight:700}.kod .Annot{color:#8e5bd8}.kod .Comment{color:var(--faint)}.kod .Method{font-weight:650}
-.uyari{color:var(--sub);font-size:12.5px;margin:6px 0}
-footer{margin-top:40px;color:var(--sub);font-size:12px;border-top:1px solid var(--bd);padding-top:12px}
-@media print{.arac{display:none}details{display:block}details>*{display:block}.kod{max-height:none}body{background:#fff}}
-"#;
-
-const JS: &str = r#"
-(function(){
-const a=document.getElementById('ara');
-if(a){a.addEventListener('input',()=>{const q=a.value.toLocaleLowerCase('tr');
-document.querySelectorAll('table.liste tbody tr').forEach(r=>{r.style.display=!q||r.textContent.toLocaleLowerCase('tr').includes(q)?'':'none'});
-document.querySelectorAll('.dosya').forEach(d=>{d.style.display=!q||d.textContent.toLocaleLowerCase('tr').includes(q)?'':'none'});});}
-const ac=document.getElementById('hepsiac'),ka=document.getElementById('hepsikapa');
-ac&&ac.addEventListener('click',()=>document.querySelectorAll('details.oge').forEach(d=>d.open=true));
-ka&&ka.addEventListener('click',()=>document.querySelectorAll('details.oge').forEach(d=>d.open=false));
-function ac_satir(){const h=location.hash;if(!h)return;const el=document.getElementById(h.slice(1));if(!el)return;
-let p=el.parentElement;while(p){if(p.tagName==='DETAILS')p.open=true;p=p.parentElement;}el.scrollIntoView({block:'center'});}
-window.addEventListener('hashchange',ac_satir);ac_satir();
-})();
-"#;
+const CSS: &str = include_str!("rapor.css");
+const JS: &str = include_str!("rapor.js");
 
 pub fn html(r: &Rapor) -> String {
-    let mut o = String::with_capacity(r.metin.len() * 2 + 256 * 1024);
+    let mut o = String::with_capacity(r.metin.len() * 2 + 512 * 1024);
     o.push_str("<!doctype html>\n<html lang=\"tr\"><head><meta charset=\"utf-8\">");
     o.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
     let _ = write!(o, "<title>JournalScanner raporu - {}</title>", esc(&r.tarih));
@@ -488,44 +427,35 @@ pub fn html(r: &Rapor) -> String {
         let _ = write!(o, "<link rel=\"icon\" href=\"data:image/png;base64,{}\">", r.logo_b64);
     }
     o.push_str("<style>");
+    for (kalin, egik, veri) in &r.yazilar {
+        let _ = write!(
+            o,
+            "@font-face{{font-family:\"Instrument Sans\";font-weight:{kalin};font-style:{};src:url(data:font/woff;base64,{veri})}}",
+            if *egik { "italic" } else { "normal" }
+        );
+    }
     o.push_str(CSS);
-    o.push_str("</style></head><body><div class=\"w\">");
-    let logo = if r.logo_b64.is_empty() {
-        String::new()
-    } else {
-        format!("<img alt=\"\" src=\"data:image/png;base64,{}\">", r.logo_b64)
-    };
+    let gc = r.genel_karar.as_ref().map_or("n", |_| etiket(r.genel_etiket).1);
     let _ = write!(
         o,
-        "<header>{logo}<div><h1>JournalScanner tarama raporu</h1><div class=\"meta\">v{} &middot; {}</div></div></header>",
-        esc(&r.surum),
-        esc(&r.tarih)
+        "</style></head><body class=\"{gc}\"><canvas id=\"halka\" data-r=\"{gc}\"></canvas>"
     );
-    let (gk, gc) = match &r.genel_karar {
-        Some(k) => (k.as_str(), etiket(r.genel_etiket).1),
-        None => ("Tarama tamamlanmadı", "n"),
-    };
-    let _ = write!(o, "<div class=\"genel {gc}\">Genel karar: {}</div>", esc(gk));
-    let ad = [
-        ("TOPLAM", ""),
-        ("KESİN", "k"),
-        ("YASAKLI", "y"),
-        ("ŞÜPHELİ", "s"),
-        ("TEMİZ", "t"),
-    ];
-    o.push_str("<div class=\"kart\">");
-    for ((a, c), v) in ad.iter().zip(&r.sayilar) {
-        let _ = write!(o, "<div class=\"c {c}\"><span>{a}</span><b>{}</b></div>", esc(v));
+    acilis(&mut o, r);
+    o.push_str("<main class=\"w\">");
+    o.push_str("<div class=\"ust\" id=\"ust\"><input id=\"ara\" type=\"search\" aria-label=\"Raporun tamamında ara\" placeholder=\"Raporun tamamında ara\">");
+    if !r.ayrintilar.is_empty() {
+        o.push_str("<a href=\"#bulgular\">Bulgular</a>");
     }
-    o.push_str("</div>");
-    okuma_rehberi(&mut o);
+    o.push_str("<a href=\"#listeler\">Listeler</a>");
+    if r.ayrintilar.iter().any(|a| a.kod.is_some()) {
+        o.push_str("<button id=\"hepsi\" type=\"button\">Kodları aç</button>");
+    }
+    o.push_str("<span class=\"say\" aria-live=\"polite\"></span></div>");
     dizin(&mut o, r);
-    o.push_str(
-        "<div class=\"arac\"><input id=\"ara\" class=\"ara\" type=\"search\" \
-         placeholder=\"Raporun tamamında ara (dosya adı, bulgu, sınıf, yol)\">\
-         <button id=\"hepsiac\" type=\"button\">Tüm kodları aç</button>\
-         <button id=\"hepsikapa\" type=\"button\">Tüm kodları kapat</button></div>",
-    );
+    okuma_rehberi(&mut o);
+    for a in &r.ayrintilar {
+        ayrinti(&mut o, a);
+    }
     // tablo satırından ayrıntıya bağlantı: (sekme, satır) -> ayrıntı kimliği
     let mut bag: std::collections::HashMap<(String, String), String> = std::collections::HashMap::new();
     for a in &r.ayrintilar {
@@ -534,93 +464,156 @@ pub fn html(r: &Rapor) -> String {
             bag.entry((a.sekme.clone(), iid.clone())).or_insert_with(|| id.clone());
         }
     }
+    o.push_str("<section class=\"listeler\" id=\"listeler\"><h2>Bütün listeler</h2>");
     for s in &r.sekmeler {
         sekme(&mut o, s, &bag);
     }
-    if !r.ayrintilar.is_empty() {
-        let _ = write!(
-            o,
-            "<h2 id=\"ayrinti\">Ayrıntılı bulgular <small>({} dosya / kayıt)</small></h2>",
-            r.ayrintilar.len()
-        );
-        for a in &r.ayrintilar {
-            ayrinti(&mut o, a);
-        }
-    }
-    o.push_str("<details class=\"teknik\" style=\"margin-top:34px\"><summary>Tam metin rapor (programın düz yazı çıktısı)</summary><pre class=\"ham\">");
+    o.push_str("<details class=\"ac\"><summary><b>Tam metin rapor</b><span>programın düz yazı çıktısı</span></summary><pre class=\"ham ic\">");
     o.push_str(&esc(&r.metin));
-    o.push_str("</pre></details>");
+    o.push_str("</pre></details></section>");
     let _ = write!(
         o,
-        "<footer>JournalScanner v{} &middot; developer: jestron &middot; Tarama yalnızca okur; hiçbir dosya silinmez veya \
-         değiştirilmez. Bu rapor tek dosyadır; internete bağlanmadan her bilgisayarda açılır.</footer>",
+        "<footer>JournalScanner v{}, developer: jestron. Tarama yalnızca okur; hiçbir dosya silinmez veya \
+         değiştirilmez. Bu rapor tek dosyadır, internete bağlanmadan her bilgisayarda açılır.</footer></main>",
         esc(&r.surum)
     );
-    o.push_str("</div><script>");
+    if !r.halka.is_empty() {
+        // tarayıcılar gölgelendiricide ASCII dışı harfi kabul etmeyebilir: açıklama satırları yazılmaz
+        o.push_str("<script type=\"x-shader\" id=\"golge\">");
+        for l in r.halka.lines().filter(|l| !l.trim_start().starts_with("//")) {
+            o.push_str(l);
+            o.push('\n');
+        }
+        o.push_str("</script>");
+    }
+    o.push_str("<script>");
     o.push_str(JS);
     o.push_str("</script></body></html>\n");
     o
 }
 
+/// "1 yasaklı işlev, 2 şüpheli öğe ve 12 temiz öğe" (sıfır olanlar yazılmaz).
+fn sayim(r: &Rapor, hangi: &[usize], renkli: bool) -> String {
+    const AD: [(&str, &str); 5] = [
+        ("öğe", ""),
+        ("kesin hile", "k"),
+        ("yasaklı işlev", "y"),
+        ("şüpheli öğe", "s"),
+        ("temiz öğe", "t"),
+    ];
+    let v: Vec<String> = hangi
+        .iter()
+        .filter(|&&i| r.sayilar[i] != "0" && !r.sayilar[i].is_empty())
+        .map(|&i| {
+            let m = format!("{} {}", esc(&r.sayilar[i]), AD[i].0);
+            if renkli {
+                format!("<span class=\"{}\">{m}</span>", AD[i].1)
+            } else {
+                m
+            }
+        })
+        .collect();
+    match v.as_slice() {
+        [] => String::new(),
+        [x] => x.clone(),
+        [bas @ .., son] => format!("{} ve {son}", bas.join(", ")),
+    }
+}
+
+/// İlk ekran: halkanın ortasında karar.
+fn acilis(o: &mut String, r: &Rapor) {
+    let sira = match (&r.genel_karar, r.genel_etiket) {
+        (None, _) => 0,
+        (_, 'k') => 1,
+        (_, 'y') => 2,
+        (_, 's') => 3,
+        _ => 4,
+    };
+    let bas = match (&r.genel_karar, sira) {
+        (None, _) => "Tarama tamamlanmadı".to_string(),
+        (Some(k), 4) => esc(k),
+        (Some(k), i) => match sayim(r, &[i], false) {
+            x if x.is_empty() => esc(k),
+            x => x,
+        },
+    };
+    let alt = match sira {
+        0 => String::new(),
+        4 => format!("Taranan {} öğede bulgu yok.", esc(&r.sayilar[0])),
+        i => match sayim(r, &[1, 2, 3][i..], false) {
+            x if x.is_empty() => String::new(),
+            x => format!("Ayrıca {x} var."),
+        },
+    };
+    let _ = write!(
+        o,
+        "<header class=\"ilk\"><div><h1>{bas}</h1><p>{}{alt}</p></div>\
+         <div class=\"kunye\"><span>JournalScanner {}, {}</span><a href=\"#ust\">Aşağı kaydır</a></div></header>",
+        match &r.genel_karar {
+            Some(k) => format!("Genel karar: {}. ", esc(k)),
+            None => String::new(),
+        },
+        esc(&r.surum),
+        esc(&r.tarih)
+    );
+}
+
 fn okuma_rehberi(o: &mut String) {
     o.push_str(
-        "<div class=\"kutu\"><b>Bu rapor nasıl okunur?</b>\
-         <p>Rapor; genel karar, bulgu dizini, her taramanın listesi ve en altta her işaretli dosyanın <b>ayrıntılı \
-         incelemesinden</b> oluşur. Ayrıntılı incelemede bulgunun ne olduğu, neden işaretlendiği, kanıtları ve dosyanın \
-         içinde hile işlevinin bulunduğu <b>kodun kendisi</b> yer alır. Renkli kod satırları bulguya neden olan satırlardır; \
-         kanıt tablosundaki satır numarasına tıklayınca o satıra gidilir.</p>\
-         <div class=\"lej\">\
-         <div><span class=\"b k\">Kesin hile</span><br>Dosyanın içeriği hile olduğunu kanıtlıyor.</div>\
-         <div><span class=\"b y\">Yasaklı işlev</span><br>Sunucuda yasak olan bir işlev var.</div>\
-         <div><span class=\"b s\">Şüpheli</span><br>Tek başına kanıt değil; elle kontrol edilmeli.</div>\
-         <div><span class=\"b i\">Bilgi</span><br>Karar değildir; yalnızca bilgi verir.</div>\
-         </div>\
+        "<details class=\"ac\" style=\"margin-top:9vh\"><summary>Bu rapor nasıl okunur?</summary><div class=\"ic\">\
+         <p>Yukarıda her bulgunun adı var, ada tıklayınca incelemesine gidilir. İncelemede bulgunun ne olduğu, neden \
+         işaretlendiği, kanıtları ve dosyanın içinde hile işlevinin bulunduğu <b>kodun kendisi</b> yer alır. Renkli kod \
+         satırları bulguya neden olan satırlardır; kanıt tablosundaki satır numarasına tıklayınca o satıra gidilir.</p>\
+         <dl class=\"kv\">\
+         <dt><span class=\"b k\">Kesin hile</span></dt><dd>Dosyanın içeriği hile olduğunu kanıtlıyor.</dd>\
+         <dt><span class=\"b y\">Yasaklı işlev</span></dt><dd>Sunucuda yasak olan bir işlev var.</dd>\
+         <dt><span class=\"b s\">Şüpheli</span></dt><dd>Tek başına kanıt değil; elle kontrol edilmeli.</dd>\
+         <dt><span class=\"b i\">Bilgi</span></dt><dd>Karar değildir; yalnızca bilgi verir.</dd></dl>\
          <p class=\"uyari\">Kararlar dosya adına göre değil, dosyanın içeriğine (koduna) göre verilir. Kodda \"bağlantılı\" \
-         işaretli satırlar, hile kodunun kullandığı ya da hile kodunu çağıran yerlerdir.</p></div>",
+         işaretli satırlar, hile kodunun kullandığı ya da hile kodunu çağıran yerlerdir.</p></div></details>",
     );
 }
 
 fn dizin(o: &mut String, r: &Rapor) {
-    if r.ayrintilar.is_empty() {
-        return;
+    let c = sayim(r, &[1, 2, 3, 4], true);
+    if !c.is_empty() {
+        let _ = write!(o, "<p class=\"cumle\" id=\"bulgular\">{c}</p>");
     }
-    let _ = write!(
-        o,
-        "<h2>Bulgu dizini <small>({} kayıt; ada tıklayınca ayrıntısına gidilir)</small></h2>\
-         <table class=\"liste\"><colgroup><col style=\"width:34%\"><col style=\"width:16%\"><col></colgroup>\
-         <thead><tr><th>Dosya / kayıt</th><th>Karar</th><th>Bulgular (işlev)</th></tr></thead><tbody>",
-        r.ayrintilar.len()
-    );
-    for a in &r.ayrintilar {
-        let (_, c) = etiket(a.tag);
-        let p = panel(&a.detay);
-        let bulgular: Vec<String> = p
-            .madde
-            .iter()
-            .map(|(t, _)| {
-                let s = karar_sinif(t);
-                format!(
-                    "<span class=\"b {s}\" style=\"margin:1px 4px 1px 0\">{}</span>",
-                    esc(madde_adi(t))
-                )
-            })
-            .collect();
-        let _ = write!(
-            o,
-            "<tr class=\"{c}\"><td><a href=\"#{}\">{}</a><div class=\"etiketler\">{}</div></td>\
-             <td><span class=\"b {c}\">{}</span></td><td>{}</td></tr>",
-            ayrinti_id(a),
-            esc(&a.baslik),
-            esc(&a.sekme),
-            esc(if a.karar.is_empty() { etiket(a.tag).0 } else { &a.karar }),
-            if bulgular.is_empty() {
-                "<span class=\"etiketler\">ayrıntıya bakın</span>".to_string()
-            } else {
-                bulgular.join("")
+    let cok = if r.ayrintilar.len() > 12 { " cok" } else { "" };
+    for tag in ['k', 'y', 's'] {
+        let (ad, c) = etiket(tag);
+        let v: Vec<&Ayrinti> = r.ayrintilar.iter().filter(|a| a.tag == tag).collect();
+        if v.is_empty() {
+            continue;
+        }
+        let _ = write!(o, "<p class=\"grupadi {c}\">{ad}</p><ul class=\"dizin{cok}\">");
+        for a in v {
+            let mut adlar: Vec<String> = Vec::new();
+            for (t, _) in &panel(&a.detay).madde {
+                let m = madde_adi(t).to_string();
+                if !adlar.contains(&m) {
+                    adlar.push(m);
+                }
             }
-        );
+            let fazla = adlar.len().saturating_sub(4);
+            adlar.truncate(4);
+            let mut alt = if adlar.is_empty() {
+                esc(&a.sekme)
+            } else {
+                esc(&adlar.join(", "))
+            };
+            if fazla > 0 {
+                let _ = write!(alt, " ve {fazla} bulgu daha");
+            }
+            let _ = write!(
+                o,
+                "<li><a href=\"#{}\"><b>{}</b><span>{alt}</span></a></li>",
+                ayrinti_id(a),
+                esc(&a.baslik)
+            );
+        }
+        o.push_str("</ul>");
     }
-    o.push_str("</tbody></table>");
 }
 
 /// Bulgu başlığının sonundaki "[KESİN HİLE]" etiketi olmadan adı.
@@ -640,9 +633,13 @@ fn sekme(o: &mut String, s: &Sekme, bag: &std::collections::HashMap<(String, Str
     let isaretli = s.satirlar.iter().filter(|x| matches!(x.tag, 'k' | 'y' | 's')).count();
     let _ = write!(
         o,
-        "<h2>{} <small>({} satır{})</small></h2>",
+        "<details class=\"ac\"><summary><b>{}</b><span>{}{}</span></summary><div class=\"ic\">",
         esc(&s.ad),
-        s.satirlar.len(),
+        if s.satirlar.is_empty() {
+            "kayıt yok".to_string()
+        } else {
+            format!("{} satır", s.satirlar.len())
+        },
         if isaretli > 0 {
             format!(", {isaretli} bulgu")
         } else {
@@ -650,12 +647,12 @@ fn sekme(o: &mut String, s: &Sekme, bag: &std::collections::HashMap<(String, Str
         }
     );
     if satir.is_empty() {
-        o.push_str("<div class=\"bos\">Kayıt yok.</div>");
+        o.push_str("<p class=\"sub\">Kayıt yok.</p></div></details>");
         return;
     }
     let _ = write!(
         o,
-        "<table class=\"liste\"><colgroup><col style=\"width:34%\"><col style=\"width:16%\"><col></colgroup>\
+        "<table class=\"liste\"><colgroup><col style=\"width:38%\"><col style=\"width:18%\"><col></colgroup>\
          <thead><tr><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody>",
         esc(&s.basliklar[0]),
         esc(&s.basliklar[1]),
@@ -664,17 +661,17 @@ fn sekme(o: &mut String, s: &Sekme, bag: &std::collections::HashMap<(String, Str
     for (row, d) in satir {
         let (_, c) = etiket(row.tag);
         let girinti = if d > 0 {
-            format!(" style=\"padding-left:{}px\"", 10 + d * 18)
+            format!(" style=\"padding-left:{}px\"", d * 18)
         } else {
             String::new()
         };
         let karar = if row.v1.is_empty() {
             String::new()
         } else {
-            format!("<span class=\"b {c}\">{}</span>", esc(&row.v1))
+            format!("<span class=\"b {c}\">{}</span>", esc(karar_adi(&row.v1)))
         };
         let git = match bag.get(&(s.ad.clone(), row.iid.clone())) {
-            Some(id) => format!("<a class=\"git\" href=\"#{id}\">ayrıntı &darr;</a>"),
+            Some(id) => format!("<a class=\"git\" href=\"#{id}\">ayrıntı</a>"),
             None => String::new(),
         };
         let _ = write!(
@@ -684,13 +681,13 @@ fn sekme(o: &mut String, s: &Sekme, bag: &std::collections::HashMap<(String, Str
             esc(&row.v2)
         );
     }
-    o.push_str("</tbody></table>");
+    o.push_str("</tbody></table></div></details>");
 }
 
 fn ayrinti(o: &mut String, a: &Ayrinti) {
     let (_, c) = etiket(a.tag);
     let p = panel(&a.detay);
-    let _ = write!(o, "<div class=\"dosya {c}\" id=\"{}\">", ayrinti_id(a));
+    let _ = write!(o, "<article class=\"dosya {c}\" id=\"{}\">", ayrinti_id(a));
     let (karar, ad) = match &p.bas {
         Some((v, n)) => (v.clone(), if n.is_empty() { a.baslik.clone() } else { n.clone() }),
         None => (
@@ -705,16 +702,16 @@ fn ayrinti(o: &mut String, a: &Ayrinti) {
     let ad_kisa = ad.rsplit(['\\', '/']).next().unwrap_or(&ad).to_string();
     let _ = write!(
         o,
-        "<div class=\"dbas\"><span class=\"b {}\">{}</span><h3>{}</h3><span class=\"etiketler\">{}</span>",
+        "<p class=\"karar\"><span class=\"b {}\" style=\"margin:0\">{}</span><span>{}</span></p><h2 style=\"--n:{}\">{}</h2>",
         karar_sinif(&karar),
-        esc(&karar),
-        esc(&ad_kisa),
-        esc(&a.sekme)
+        esc(karar_adi(&karar)),
+        esc(&a.sekme),
+        ad_kisa.chars().count().max(1),
+        esc(&ad_kisa)
     );
-    if !a.yol.is_empty() {
-        let _ = write!(o, "<div class=\"yolu\">{}</div>", esc(&a.yol));
+    if !a.yol.is_empty() && !p.kv.iter().any(|(k, _)| k == "Yol") {
+        let _ = write!(o, "<p class=\"yolu\">{}</p>", esc(&a.yol));
     }
-    o.push_str("</div>");
     let did = ayrinti_id(a);
     let (notlar, kv): (Vec<_>, Vec<_>) = p.kv.iter().partition(|(k, _)| k == "Not");
     if !kv.is_empty() {
@@ -730,13 +727,6 @@ fn ayrinti(o: &mut String, a: &Ayrinti) {
             );
         }
         o.push_str("</dl>");
-    }
-    if !p.madde.is_empty() {
-        let _ = write!(
-            o,
-            "<h4>Neden işaretlendi <small class=\"etiketler\">({} bulgu; her bulgunun kanıtı ve kodda bulunduğu yer)</small></h4>",
-            p.madde.len()
-        );
     }
     for (t, alt) in &p.madde {
         madde(o, t, alt, a.kod.as_ref(), &did);
@@ -754,7 +744,7 @@ fn ayrinti(o: &mut String, a: &Ayrinti) {
             o.push_str("<h4>Ayrıntı</h4><pre class=\"ham\">");
         } else {
             o.push_str(
-                "<details class=\"teknik\"><summary>Teknik ayrıntı (programın ek çıktısı)</summary><pre class=\"ham\">",
+                "<details class=\"ac\" style=\"margin-top:56px\"><summary>Teknik ayrıntı</summary><pre class=\"ham ic\">",
             );
         }
         for l in &p.ham {
@@ -770,7 +760,7 @@ fn ayrinti(o: &mut String, a: &Ayrinti) {
     if let Some(k) = &a.kod {
         kod(o, k, &ayrinti_id(a));
     }
-    o.push_str("</div>");
+    o.push_str("</article>");
 }
 
 /// Bir bulgunun alt satırları: sade açıklamalar ve her kod yeri ile o yerdeki kanıtlar.
@@ -782,13 +772,6 @@ struct KodYeri {
 }
 
 fn madde(o: &mut String, t: &str, alt: &[String], kod: Option<&KodRapor>, did: &str) {
-    let s = karar_sinif(t);
-    let _ = write!(
-        o,
-        "<div class=\"madde\"><div class=\"mt\"><span class=\"b {s}\">{}</span>{}</div>",
-        esc(t.rfind('[').map_or("bulgu", |i| t[i + 1..].trim_end_matches(']'))),
-        esc(madde_adi(t))
-    );
     let mut kv: Vec<(String, String)> = Vec::new();
     let mut yerler: Vec<KodYeri> = Vec::new();
     let mut diger: Vec<String> = Vec::new();
@@ -837,6 +820,23 @@ fn madde(o: &mut String, t: &str, alt: &[String], kod: Option<&KodRapor>, did: &
             _ => diger.push(l.to_string()),
         }
     }
+    let mut al = |ad: &str| kv.iter().position(|k| k.0 == ad).map(|i| kv.remove(i).1);
+    let (kisaca, ne) = (al("Kısaca"), al("Ne yapıyor"));
+    let ad = madde_adi(t);
+    let _ = write!(
+        o,
+        "<section class=\"madde {}\"><h3>{}</h3>",
+        karar_sinif(t),
+        esc(kisaca.as_deref().unwrap_or(ad))
+    );
+    if kisaca.is_some() || ne.is_some() {
+        o.push_str("<p class=\"ne\">");
+        if kisaca.is_some() {
+            let _ = write!(o, "<b>{}.</b> ", esc(ad.trim_end_matches('.')));
+        }
+        o.push_str(&esc(ne.as_deref().unwrap_or("")));
+        o.push_str("</p>");
+    }
     if !kv.is_empty() {
         o.push_str("<dl class=\"kv\">");
         for (k, v) in &kv {
@@ -848,15 +848,15 @@ fn madde(o: &mut String, t: &str, alt: &[String], kod: Option<&KodRapor>, did: &
         let git = kod.and_then(|k| kod_yeri_baglanti(k, &y.yer, did));
         let _ = write!(
             o,
-            "<div class=\"yer\"><span class=\"etiketler\">Kod yeri</span> <span class=\"mono\">{}</span>{}",
+            "<div class=\"yer\"><span class=\"mono\">{}</span>{}",
             esc(&y.yer),
             match git {
-                Some(h) => format!(" <a class=\"git\" href=\"#{h}\">koda git &rarr;</a>"),
+                Some(h) => format!(" <a class=\"git\" href=\"#{h}\">koda git</a>"),
                 None => String::new(),
             }
         );
         if !y.rol.is_empty() {
-            let _ = write!(o, "<div class=\"etiketler\">Bu sınıf: {}</div>", esc(&y.rol));
+            let _ = write!(o, "<div class=\"etiketler\">{}</div>", esc(&y.rol));
         }
         if !y.kanit.is_empty() {
             o.push_str(
@@ -884,7 +884,7 @@ fn madde(o: &mut String, t: &str, alt: &[String], kod: Option<&KodRapor>, did: &
         }
         o.push_str("</ul>");
     }
-    o.push_str("</div>");
+    o.push_str("</section>");
 }
 
 /// "a/B.class  ->  m() metodu" kod yerini rapordaki kod bölümüne (mümkünse metodun satırına) bağlar.
@@ -920,7 +920,7 @@ fn kod_yeri_baglanti(k: &KodRapor, yer: &str, did: &str) -> Option<String> {
 }
 
 fn kod(o: &mut String, k: &KodRapor, did: &str) {
-    o.push_str("<div class=\"kodbas\"><h4>Kod incelemesi: hile işlevi dosyanın neresinde?</h4>");
+    o.push_str("<div class=\"kodbas\"><h4>Hile işlevi dosyanın neresinde?</h4>");
     if !k.hata.is_empty() {
         let _ = write!(o, "<p class=\"uyari\">Kod açılamadı: {}</p></div>", esc(&k.hata));
         return;
@@ -935,7 +935,7 @@ fn kod(o: &mut String, k: &KodRapor, did: &str) {
         k.toplam, isaretli, bagli
     );
     if !k.dosya_kanit.is_empty() {
-        o.push_str("<div class=\"madde\"><div class=\"mt\">Dosyanın geneline ait kanıtlar</div>");
+        o.push_str("<div class=\"yer\"><b>Dosyanın geneline ait kanıtlar</b>");
         kanit_gruplari(o, &k.dosya_kanit, &[], "");
         o.push_str("</div>");
     }
@@ -947,9 +947,9 @@ fn kod(o: &mut String, k: &KodRapor, did: &str) {
         );
         for (i, e) in k.ogeler.iter().enumerate() {
             let (s, ad) = if e.sev >= 0 {
-                (sev_sinif(e.sev), sev_name(e.sev).to_string())
+                (sev_sinif(e.sev), karar_adi(sev_name(e.sev)).to_string())
             } else {
-                ("n", format!("bağlantılı ({})", sev_name(e.rel_sev)))
+                ("n", format!("bağlantılı ({})", karar_adi(sev_name(e.rel_sev))))
             };
             let _ = write!(
                 o,
@@ -971,7 +971,7 @@ fn kod(o: &mut String, k: &KodRapor, did: &str) {
     if !k.atlanan.is_empty() {
         let _ = write!(
             o,
-            "<details class=\"teknik\"><summary>Kodu rapora sığmayan {} öğe (rapor dosyası çok büyümesin diye; hepsi \
+            "<details class=\"ac\"><summary>Kodu rapora sığmayan {} öğe (rapor dosyası çok büyümesin diye; hepsi \
              programdaki \"Kodu incele\" ile görülebilir)</summary><table class=\"kanit\"><colgroup><col style=\"width:20%\"><col>\
              </colgroup><thead><tr><th>Önem</th>\
              <th>Öğe</th></tr></thead><tbody>",
@@ -979,9 +979,9 @@ fn kod(o: &mut String, k: &KodRapor, did: &str) {
         );
         for (yol, sev, rel) in &k.atlanan {
             let (s, ad) = if *sev >= 0 {
-                (sev_sinif(*sev), sev_name(*sev).to_string())
+                (sev_sinif(*sev), karar_adi(sev_name(*sev)).to_string())
             } else {
-                ("n", format!("bağlantılı ({})", sev_name(*rel)))
+                ("n", format!("bağlantılı ({})", karar_adi(sev_name(*rel))))
             };
             let _ = write!(
                 o,
@@ -1018,13 +1018,13 @@ fn oge_etiketleri(e: &KodOge) -> String {
 fn oge(o: &mut String, e: &KodOge, id: &str, acik: bool) {
     let v = &e.view;
     let (s, ad) = if e.sev >= 0 {
-        (sev_sinif(e.sev), sev_name(e.sev).to_string())
+        (sev_sinif(e.sev), karar_adi(sev_name(e.sev)).to_string())
     } else {
         ("n", "bağlantılı".to_string())
     };
     let _ = write!(
         o,
-        "<details class=\"oge\" id=\"{id}\"{}><summary><span class=\"b {s}\">{}</span><span class=\"ad\">{}</span>\
+        "<details class=\"oge ac\" id=\"{id}\"{}><summary><span class=\"b {s}\">{}</span><span class=\"ad\">{}</span>\
          <span class=\"etiketler\">{}</span></summary><div class=\"ic\">",
         if acik { " open" } else { "" },
         esc(&ad),
@@ -1079,15 +1079,15 @@ fn kanit_gruplari(o: &mut String, marks: &[Mark], satir: &[Option<usize>], id: &
         let s = sev_sinif(*gsev);
         let _ = write!(
             o,
-            "<div class=\"grup {s}\"><div class=\"gt\"><span class=\"b {s}\">{}</span>{}</div>",
-            esc(sev_name(*gsev)),
-            esc(label)
+            "<div class=\"grup {s}\"><div class=\"gt\"><b>{}</b> <span class=\"sub\">{}</span></div>",
+            esc(label),
+            esc(karar_adi(sev_name(*gsev)))
         );
         if !m0.summary.is_empty() {
-            let _ = write!(o, "<p><b>Kısaca:</b> {}</p>", esc(&m0.summary));
+            let _ = write!(o, "<p>{}</p>", esc(&m0.summary));
         }
         if !m0.explain.is_empty() {
-            let _ = write!(o, "<p class=\"ne\"><b>Ne yapıyor:</b> {}</p>", esc(&m0.explain));
+            let _ = write!(o, "<p class=\"sub\">{}</p>", esc(&m0.explain));
         }
         o.push_str(
             "<table class=\"kanit\"><colgroup><col style=\"width:4%\"><col style=\"width:17%\"><col style=\"width:10%\">\
@@ -1145,11 +1145,11 @@ fn kod_satirlari(o: &mut String, e: &KodOge, id: &str) {
             v.lines.len()
         );
     }
-    o.push_str("<div class=\"kod\">");
+    o.push_str("<div class=\"kod\" tabindex=\"0\"><div>");
     let mut onceki = 0usize;
     for (a, b) in araliklar {
         if a > onceki {
-            let _ = write!(o, "<div class=\"bosluk\">… {} satır atlandı …</div>", a - onceki);
+            let _ = write!(o, "<div class=\"bosluk\">{} satır atlandı</div>", a - onceki);
         }
         for l in &v.lines[a..b.min(v.lines.len())] {
             let cls = if l.sev >= 0 {
@@ -1173,7 +1173,7 @@ fn kod_satirlari(o: &mut String, e: &KodOge, id: &str) {
             if !l.note.is_empty() {
                 let _ = write!(
                     o,
-                    "<div class=\"not {}\">&#9664; {}</div>",
+                    "<div class=\"not {}\"><span>{}</span></div>",
                     if l.sev >= 0 { sev_sinif(l.sev) } else { "" },
                     esc(&l.note)
                 );
@@ -1184,11 +1184,11 @@ fn kod_satirlari(o: &mut String, e: &KodOge, id: &str) {
     if onceki < v.lines.len() {
         let _ = write!(
             o,
-            "<div class=\"bosluk\">… {} satır atlandı …</div>",
+            "<div class=\"bosluk\">{} satır atlandı</div>",
             v.lines.len() - onceki
         );
     }
-    o.push_str("</div>");
+    o.push_str("</div></div>");
 }
 
 #[cfg(test)]
@@ -1243,6 +1243,8 @@ mod tests {
             }],
             metin: "düz <metin>".into(),
             logo_b64: String::new(),
+            yazilar: Vec::new(),
+            halka: String::new(),
         }
     }
 
@@ -1254,8 +1256,12 @@ mod tests {
         assert!(h.contains("id=\"d-Mod_Taramas_-0\""), "{}", &h[..200]);
         assert!(h.contains("href=\"#d-Mod_Taramas_-0\""));
         assert!(h.contains("TriggerBot / otomatik vuruş"));
-        assert!(h.contains("<dt>Kısaca</dt><dd>Kod otomatik vuruyor</dd>"));
+        assert!(h.contains("<h3>Kod otomatik vuruyor</h3><p class=\"ne\"><b>TriggerBot / otomatik vuruş.</b>"));
         assert!(h.contains("Bu rapor nasıl okunur?"));
+        assert_eq!(
+            [karar_adi("SUPHELI"), karar_adi("KESİN HİLE"), karar_adi("Aktif")],
+            ["Şüpheli", "Kesin hile", "Aktif"]
+        );
         assert!(h.contains("düz &lt;metin&gt;"));
     }
 

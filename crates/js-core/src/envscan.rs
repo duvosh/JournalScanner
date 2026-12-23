@@ -883,6 +883,7 @@ fn scan_sandboxes(c: &mut Ctx, homes: &[String]) {
 // ---------------------------------------------------------------------------------------
 
 pub fn scan_envs(progress: Option<StrProgress>, stop: Option<Arc<StopFlag>>) -> EnvScan {
+    crate::load::background();
     let t0 = now_epoch();
     let say = |m: &str| {
         if let Some(p) = progress {

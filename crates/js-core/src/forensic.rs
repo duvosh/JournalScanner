@@ -16,7 +16,8 @@
 //!   3. Çalıştırma geçmişi: BAM, UserAssist, MUICache, Uyumluluk Yardımcısı, PCA, ShellBags,
 //!      atlama listeleri. Dosya duruyorsa İÇERİĞİ taranır.
 //!   4. İz silme: USN günlüğü silme / kapatma, olay günlüğü temizleme, Prefetch kapatma /
-//!      temizleme, toplu silinen Prefetch / Son kullanılanlar / Minecraft logları.
+//!      temizleme, toplu silinen Prefetch / Son kullanılanlar / Minecraft logları. Kapatılmış
+//!      hizmetler, boşaltılmış geçmiş, kendini silen program ve saat değişikliği: `wipe`.
 //!
 //! İlke: dosya ADI hiçbir zaman karar vermez. KESİN yalnızca içerik analizinden gelir;
 //! kanıtlanmış bütünlük bozulması / iz silme ŞÜPHELİ, salt geçmiş kaydı BİLGİ'dir. Meşru
@@ -211,6 +212,7 @@ pub fn content_check_par(paths: &[String]) -> Vec<CcOut> {
                     if i >= n {
                         break;
                     }
+                    crate::load::background();
                     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| content_check(&paths[i])))
                         .unwrap_or(None);
                     if let Ok(mut s) = slots[i].lock() {
@@ -238,6 +240,7 @@ fn content_check_uncached(path: &str, sz: u64) -> CcOut {
     }
     let head = read_file(path, 512, 0)?;
     if head.starts_with(b"MZ") {
+        let _permit = crate::load::permit(sz * 4);
         let data = read_file(path, -1, 0)?;
         if crate::selfid::is_own_component(&data) {
             return None;
@@ -2426,23 +2429,39 @@ fn check_wipes(o: &mut Out) {
         }
     }
     let cutoff = now - 7.0 * 86400.0;
+    // Kullanıcı klasöründen çalıştırılmış, artık diskte olmayan programlar: ne zaman silindikleri aranır.
+    let gone_exe: BTreeSet<String> = win::exec_history(&win::dos_devices())
+        .into_iter()
+        .filter(|(p, _, t, _)| *t >= cutoff && user_drop_path(p) && !is_file(p))
+        .map(|(p, ..)| py_lower(path_basename(&p).as_ref()))
+        .filter(|n| n.ends_with(".exe"))
+        .collect();
     let want = |name: &str, reason: u32| {
         if reason & 0x200 == 0 {
             return false;
         }
         let l = py_lower(name);
+        if gone_exe.contains(&l) || (l.starts_with("$i") && l.len() >= 8) {
+            return true;
+        }
         l.ends_with(".pf") || l.ends_with(".lnk") || l.ends_with("-ms") || l.ends_with(".log") || l.ends_with(".log.gz")
     };
     let mut pf_del: Vec<(f64, String)> = Vec::new();
     let mut lnk_del: Vec<(f64, String)> = Vec::new();
     let mut mclog_del: Vec<(f64, String)> = Vec::new();
+    let mut exe_del: Vec<(f64, String)> = Vec::new();
+    let mut recycled: Vec<(f64, String)> = Vec::new();
     for d in &drives {
         for (p, act, t) in crate::journal::usn_collect(*d, cutoff, &want) {
             if act != "silindi" {
                 continue;
             }
             let l = py_lower(&p);
-            if l.ends_with(".pf") && l.contains("\\prefetch\\") {
+            if l.contains("\\$recycle.bin\\") {
+                recycled.push((t, p));
+            } else if l.ends_with(".exe") {
+                exe_del.push((t, p));
+            } else if l.ends_with(".pf") && l.contains("\\prefetch\\") {
                 pf_del.push((t, p));
             } else if (l.ends_with(".lnk") || l.ends_with("-ms")) && l.contains("\\recent\\") {
                 lnk_del.push((t, p));
@@ -2535,6 +2554,7 @@ fn check_wipes(o: &mut Out) {
         },
         format!("5 dakika içinde en çok {} silme", mc_burst),
     );
+    crate::wipe::check(o, &exe_del, &pf_del, &recycled);
     o.stats.push(format!(
         "İz silme: sistem sürücüsü USN günlüğü, olay günlüğü temizleme (30 gün), Prefetch ({} kayıt); {} sürücüde son 7 günün silme kayıtları",
         pf_count,
@@ -3053,6 +3073,7 @@ pub fn java_link_findings() -> (Vec<crate::dllscan::DllFinding>, StrList) {
 /// Genel Tarama (Disk Taraması) bütünlük + derin analiz bölümü. `full`: tüm diskler taranıyor
 /// (takılı USB diskler zaten kapsanır).
 pub fn scan_integrity(progress: Option<StrProgress>, stop: Option<&StopFlag>, full: bool) -> ForensicScan {
+    crate::load::background();
     let say = |m: &str| {
         if let Some(p) = progress {
             p(m);

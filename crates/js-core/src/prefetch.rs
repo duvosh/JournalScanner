@@ -629,6 +629,7 @@ fn mk(cat: &str, label: &str, explain: &str, pf: &Prefetch, files: &[String], sr
 }
 
 pub fn scan_prefetch(ev: Option<&EventResult>, stop: Option<&StopFlag>) -> PrefetchResult {
+    crate::load::background();
     let mut out = PrefetchResult {
         enabled: prefetch_enabled(),
         ..Default::default()

@@ -7,6 +7,8 @@ pub struct Shot {
     kare: u64,
     istendi: bool,
     en_erken: std::time::Instant,
+    /// `JS_GUI_EKRAN` içindeki "cek" adımının dosyası; program kapanmadan art arda çekilir.
+    ara: Option<String>,
 }
 
 impl Shot {
@@ -20,10 +22,29 @@ impl Shot {
             kare: 0,
             istendi: false,
             en_erken: std::time::Instant::now() + std::time::Duration::from_millis(ms),
+            ara: None,
         }
     }
 
+    pub fn cek(&mut self, ctx: &egui::Context, n: usize) {
+        if let Ok(d) = std::env::var("JS_GUI_CEK") {
+            self.ara = Some(format!("{d}{n}.bmp"));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+        }
+    }
+
+    pub fn cekiliyor(&self) -> bool {
+        self.ara.is_some()
+    }
+
     pub fn tick(&mut self, ctx: &egui::Context) {
+        if let Some(d) = self.ara.clone() {
+            if let Some(img) = gelen(ctx) {
+                let _ = std::fs::write(d, bmp(&img));
+                self.ara = None;
+            }
+            return;
+        }
         let Some(hedef) = self.hedef.clone() else { return };
         self.kare += 1;
         ctx.request_repaint();
@@ -31,17 +52,20 @@ impl Shot {
             self.istendi = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
         }
-        let img = ctx.input(|i| {
-            i.raw.events.iter().find_map(|e| match e {
-                egui::Event::Screenshot { image, .. } => Some(image.clone()),
-                _ => None,
-            })
-        });
-        if let Some(img) = img {
+        if let Some(img) = gelen(ctx) {
             let _ = std::fs::write(&hedef, bmp(&img));
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
+}
+
+fn gelen(ctx: &egui::Context) -> Option<std::sync::Arc<egui::ColorImage>> {
+    ctx.input(|i| {
+        i.raw.events.iter().find_map(|e| match e {
+            egui::Event::Screenshot { image, .. } => Some(image.clone()),
+            _ => None,
+        })
+    })
 }
 
 fn bmp(img: &egui::ColorImage) -> Vec<u8> {

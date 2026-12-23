@@ -1129,6 +1129,7 @@ fn c_atoi(s: &str) -> i32 {
 }
 
 pub fn scan_devices(days: i32, progress: Option<StrProgress>) -> DeviceResult {
+    crate::load::background();
     let mut res = DeviceResult {
         days,
         ..Default::default()

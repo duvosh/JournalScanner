@@ -233,6 +233,13 @@ pub fn looks_neutered(b: &[u8]) -> bool {
         || (g(0) == 0x0F && g(1) == 0x0B)
 }
 
+/// Adres modülün yürütülebilir bir bölümünde mi.
+pub fn is_code_rva(pe: &PeInfo, rva: u32) -> bool {
+    pe.secs
+        .iter()
+        .any(|s| s.chars & 0x2000_0000 != 0 && rva >= s.rva && rva - s.rva < s.vsize.max(s.raw_size))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Hk {
     Sys,
@@ -259,10 +266,10 @@ pub fn hk_name(k: Hk) -> &'static str {
     }
 }
 
-struct HookState {
+pub(crate) struct HookState {
     hook_an: BTreeMap<String, Analysis>,
     note_count: BTreeMap<String, i32>,
-    worst: Verdict,
+    pub(crate) worst: Verdict,
 }
 
 impl Ctx {
@@ -314,7 +321,7 @@ impl Ctx {
         r
     }
 
-    fn hook_report(
+    pub(crate) fn hook_report(
         &mut self,
         t: &Target,
         hs: &mut HookState,
@@ -438,6 +445,7 @@ impl Ctx {
             worst: Verdict::Clean,
         };
         let mut shown_lines: Vec<String> = Vec::new();
+        let mut sys_exports: HashMap<u64, u16> = HashMap::new(); // sistem API adresi -> modül sırası
         let mut base_to_path: HashMap<String, String> = HashMap::new();
         for m in &t.mods {
             if !m.path.is_empty() {
@@ -486,9 +494,38 @@ impl Ctx {
                         rel.sort_by_key(|r| r.rva);
                         let delta = m.base.wrapping_sub(fpe.image_base);
                         mods_checked += 1;
+                        if self.in_sys_dir(&lp) {
+                            sys_exports.extend(exps.iter().map(|e| (m.base + e.rva as u64, hook_idx as u16)));
+                            if let Some((n, rva)) = crate::inject::stomped(&fb, &fpe, &mem, &rel, delta) {
+                                patches += 1;
+                                suspect += 1;
+                                shown_lines.push(format!("{} kodunun üstüne yazılmış ({} bayt)", mod_name, n));
+                                let mut b = Analysis {
+                                    path: m.path.clone(),
+                                    sig_text: sig_text(&si),
+                                    ..Default::default()
+                                };
+                                add_ev(
+                                    &mut b,
+                                    'H',
+                                    35,
+                                    &format!("Sistem DLL'i {}: kod bölümünde art arda {} bayt diskteki halinden FARKLI (ilk RVA {}): imzalı DLL'in içine başka kod yazılmış (module stomping)", mod_name, n, hex(rva as u64)),
+                                );
+                                decide(&mut b);
+                                hs.worst = hs.worst.max(b.verdict);
+                                let ix = self.register(
+                                    "API YAMASI (sistem DLL'inin kodu ezilmiş)",
+                                    &m.path,
+                                    Some(Arc::new(b)),
+                                    &format!("{} bayt fark; ilk RVA {}", n, hex(rva as u64)),
+                                    "",
+                                );
+                                self.findings[ix].loaded = true;
+                            }
+                        }
                         for ex in &exps {
-                            if ex.rva as usize + 32 > mem.len() {
-                                continue;
+                            if ex.rva as usize + 32 > mem.len() || !is_code_rva(&fpe, ex.rva) {
+                                continue; // dışa aktarılan değişken (ör. GDI32!gW32PID) kod değildir, çalışırken değişir
                             }
                             let fo = pe_rva_to_off(&fpe, fb.len(), ex.rva);
                             if fo == NO_OFF || fo + 32 > fb.len() {
@@ -777,6 +814,12 @@ impl Ctx {
                 }
             }
         }
+        let inj = self.inject_checks(t, &mut hs, &sys_exports);
+        suspect += inj.suspect;
+        shown_lines.extend(inj.lines.into_iter().take(12));
+        if !inj.done.is_empty() {
+            self.out(&format!("  Ek kontroller: {}", inj.done.join(", ")), COL_GRY);
+        }
         for l in &shown_lines {
             self.out(&format!("  [!] hook: {}", l), COL_YEL);
         }
@@ -787,8 +830,8 @@ impl Ctx {
             iat_checked,
             if suspect != 0 {
                 format!(
-                    "  -> {} ŞÜPHELİ HOOK/YAMA ({} IAT, {} yama)",
-                    suspect, iat_susp, patches
+                    "  -> {} ŞÜPHELİ HOOK/YAMA ({} IAT, {} yama, {} enjeksiyon izi)",
+                    suspect, iat_susp, patches, inj.suspect
                 )
             } else {
                 "  temiz".to_string()
@@ -826,6 +869,21 @@ mod tests {
         assert!(looks_neutered(&[0xC3, 0, 0, 0, 0, 0]));
         assert!(looks_neutered(&[0x31, 0xC0, 0xC3, 0, 0, 0]));
         assert!(!looks_neutered(&[0x48, 0x89, 0x5C, 0x24, 0x08, 0x57]));
+    }
+    #[test]
+    fn veri_disa_aktarimi_kod_degil() {
+        let sec = |rva: u32, chars: u32| PeSec {
+            rva,
+            vsize: 0x1000,
+            chars,
+            ..Default::default()
+        };
+        let pe = PeInfo {
+            secs: vec![sec(0x1000, 0x6000_0020), sec(0x2000, 0xC000_0040)],
+            ..Default::default()
+        };
+        assert!(is_code_rva(&pe, 0x1000) && is_code_rva(&pe, 0x1FFF));
+        assert!(!is_code_rva(&pe, 0x2010) && !is_code_rva(&pe, 0x500));
     }
     #[test]
     fn data_dir_garbage() {

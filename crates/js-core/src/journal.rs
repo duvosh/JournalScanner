@@ -2,7 +2,7 @@ use crate::content::{analyze_files, content_lines, ContentVerdict};
 use crate::data::{KNOWN_CLIENTS, STRONG_CHEAT_TERMS};
 use crate::locations::{recycle_bin_index, recycle_lookup};
 use crate::util::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
 #[derive(Debug, Clone)]
@@ -313,6 +313,7 @@ const USN_REASON_DATA_EXTEND: u32 = 0x2;
 const USN_REASON_DATA_TRUNCATION: u32 = 0x4;
 const USN_REASON_FILE_CREATE: u32 = 0x100;
 const USN_REASON_FILE_DELETE: u32 = 0x200;
+const USN_REASON_RENAME_OLD_NAME: u32 = 0x1000;
 const USN_REASON_RENAME_NEW_NAME: u32 = 0x2000;
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -522,6 +523,33 @@ pub fn usn_collect(drive: char, cutoff: f64, want: &dyn Fn(&str, u32) -> bool) -
     usn_win::usn_collect(drive, cutoff, want)
 }
 
+/// Uzantısı değişmiş dosyaların kimlikleri (Windows); günlük okunamıyorsa boş.
+#[cfg(windows)]
+pub fn usn_ext_changed(drive: char) -> HashSet<u64> {
+    usn_win::usn_ext_changed(drive)
+}
+
+/// Ad değişikliği iki kayıttır: önce eski ad, sonra yeni ad. Uzantı farklıysa dosya işaretlenir.
+#[derive(Default)]
+struct ExtTracker {
+    old: HashMap<u64, String>,
+    changed: HashSet<u64>,
+}
+
+impl ExtTracker {
+    fn add(&mut self, r: &UsnRec) {
+        let ext = |n: &str| path_splitext(&py_lower(n)).1;
+        if r.reason & USN_REASON_RENAME_NEW_NAME != 0 {
+            // Kapanış kaydı aynı sebebi yineler; eski ad o zaman artık yoktur.
+            if self.old.remove(&r.frn).is_some_and(|o| o != ext(&r.name)) {
+                self.changed.insert(r.frn);
+            }
+        } else if r.reason & USN_REASON_RENAME_OLD_NAME != 0 {
+            self.old.insert(r.frn, ext(&r.name));
+        }
+    }
+}
+
 #[cfg(windows)]
 mod usn_win {
     use super::*;
@@ -667,6 +695,65 @@ mod usn_win {
         errs: &mut StrList,
         all_events: Option<bool>,
     ) {
+        let mut parent_cache: BTreeMap<u64, String> = BTreeMap::new();
+        let mut dedup: BTreeMap<String, JEntry> = BTreeMap::new();
+        let read = each_usn(drive, &mut |hv, rec| {
+            let fe = filetime_to_epoch(rec.time_stamp as u64);
+            let when = fe.unwrap_or(0.0);
+            if cutoff != 0.0 && when < cutoff {
+                return;
+            }
+            let action = match usn_action(rec.reason) {
+                Some(a) => a,
+                None => return,
+            };
+            if !want(&rec.name, rec.reason) {
+                return;
+            }
+            let parent = resolve_parent(hv, rec.parent_frn, &mut parent_cache);
+            let full = if parent.is_empty() {
+                rec.name.clone()
+            } else {
+                path_join(&parent, &rec.name)
+            };
+            let key = if all_events.is_some() {
+                format!("{}|{}|{}", py_lower(&full), action, when)
+            } else {
+                py_lower(&full)
+            };
+            let replace = match dedup.get(&key) {
+                None => true,
+                Some(d) => when > d.t,
+            };
+            if replace {
+                dedup.insert(
+                    key,
+                    JEntry {
+                        path: full,
+                        action: action.to_string(),
+                        t: when,
+                        when: fmt_dt(Some(when)),
+                        source: "USN".to_string(),
+                        frn: rec.frn,
+                    },
+                );
+            }
+        });
+        if let Err(e) = read {
+            errs.push(e);
+        }
+        out.extend(dedup.into_values());
+    }
+
+    /// Günlükte uzantısı değişmiş görünen dosyaların kimlikleri. Günlük okunamıyorsa boş döner.
+    pub fn usn_ext_changed(drive: char) -> HashSet<u64> {
+        let mut t = ExtTracker::default();
+        let _ = each_usn(drive, &mut |_, rec| t.add(&rec));
+        t.changed
+    }
+
+    /// USN günlüğünü baştan sona okur; `f` açık birim tanıtıcısını ve kaydı alır.
+    fn each_usn(drive: char, f: &mut dyn FnMut(HANDLE, UsnRec)) -> Result<(), String> {
         let vol: Vec<u16> = format!("\\\\.\\{}:", drive)
             .encode_utf16()
             .chain(std::iter::once(0))
@@ -686,8 +773,7 @@ mod usn_win {
         let hv = match hv {
             Ok(h) if h != INVALID_HANDLE_VALUE => Handle(h),
             _ => {
-                errs.push(format!("{}: USN günlüğü açılamadı (yönetici gerekir)", drive));
-                return;
+                return Err(format!("{}: USN günlüğü açılamadı (yönetici gerekir)", drive));
             }
         };
 
@@ -707,16 +793,13 @@ mod usn_win {
             )
         };
         if ok.is_err() {
-            errs.push(format!("{}: USN günlüğü yok veya sorgulanamadı", drive));
-            return;
+            return Err(format!("{}: USN günlüğü yok veya sorgulanamadı", drive));
         }
         let journal_id = rd64(&jd);
 
-        let mut parent_cache: BTreeMap<u64, String> = BTreeMap::new();
         let mut start_usn: i64 = 0;
         let mut buf = vec![0u8; 1 << 20];
         let mut guard = 0;
-        let mut dedup: BTreeMap<String, JEntry> = BTreeMap::new();
         while guard < 4000 {
             guard += 1;
             let mut rd = [0u8; 40];
@@ -749,53 +832,14 @@ mod usn_win {
                 None => break,
             };
             for rec in recs {
-                let fe = filetime_to_epoch(rec.time_stamp as u64);
-                let when = fe.unwrap_or(0.0);
-                if cutoff != 0.0 && when < cutoff {
-                    continue;
-                }
-                let action = match usn_action(rec.reason) {
-                    Some(a) => a,
-                    None => continue,
-                };
-                if !want(&rec.name, rec.reason) {
-                    continue;
-                }
-                let parent = resolve_parent(hv.0, rec.parent_frn, &mut parent_cache);
-                let full = if parent.is_empty() {
-                    rec.name.clone()
-                } else {
-                    path_join(&parent, &rec.name)
-                };
-                let key = if all_events.is_some() {
-                    format!("{}|{}|{}", py_lower(&full), action, when)
-                } else {
-                    py_lower(&full)
-                };
-                let replace = match dedup.get(&key) {
-                    None => true,
-                    Some(d) => when > d.t,
-                };
-                if replace {
-                    dedup.insert(
-                        key,
-                        JEntry {
-                            path: full,
-                            action: action.to_string(),
-                            t: when,
-                            when: fmt_dt(Some(when)),
-                            source: "USN".to_string(),
-                            frn: rec.frn,
-                        },
-                    );
-                }
+                f(hv.0, rec);
             }
             if next == start_usn {
                 break;
             }
             start_usn = next;
         }
-        out.extend(dedup.into_values());
+        Ok(())
     }
 }
 
@@ -830,6 +874,7 @@ struct Item {
 
 /// Journal Geçmişi: dosya hareketleri (USN + Recent) + çalıştırma geçmişi + iz silme.
 pub fn scan_journal(days: i32, progress: Option<StrProgress>, stop: Option<&StopFlag>) -> JournalScan {
+    crate::load::background();
     let mut s = scan_journal_files(days, progress, stop);
     if !stop.is_some_and(|f| f.is_set()) {
         let t = crate::forensic::scan_traces(progress, stop);
@@ -1294,6 +1339,26 @@ mod tests {
         assert_eq!(usn_action(USN_REASON_FILE_CREATE), Some("oluşturuldu"));
         assert_eq!(usn_action(USN_REASON_DATA_EXTEND), Some("değiştirildi"));
         assert_eq!(usn_action(0x8000_0000), None);
+    }
+
+    #[test]
+    fn uzanti_degisikligi() {
+        let mut t = ExtTracker::default();
+        let mut go = |frn, reason, name: &str| {
+            t.add(&UsnRec {
+                frn,
+                reason,
+                name: name.into(),
+                ..Default::default()
+            })
+        };
+        go(1, USN_REASON_RENAME_OLD_NAME, "hile.jar");
+        go(1, USN_REASON_RENAME_NEW_NAME, "tatil.mp4");
+        go(1, USN_REASON_RENAME_NEW_NAME | 0x8000_0000, "tatil.mp4");
+        go(2, USN_REASON_RENAME_OLD_NAME, "a.PNG");
+        go(2, USN_REASON_RENAME_NEW_NAME, "b.png");
+        go(3, USN_REASON_FILE_CREATE, "c.mp4");
+        assert_eq!(t.changed, HashSet::from([1]));
     }
 
     #[test]

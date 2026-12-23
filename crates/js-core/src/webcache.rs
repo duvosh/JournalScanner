@@ -203,6 +203,34 @@ fn find_dirs(root: &str, depth: i32, budget: &mut i32, out: &mut StrList) {
     }
 }
 
+/// Başında yük (PE / jar / arşiv) olan girdilerin sırası ve adresi; yük girdinin başında ya da anahtarın hemen
+/// ardındadır. On binlerce küçük dosyanın her açılışında virüsten koruma beklendiği için birkaç iş parçacığıyla okunur.
+fn with_payload(files: &[crate::util::DirEntry], stopped: &(dyn Fn() -> bool + Sync)) -> Vec<(usize, String)> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let out = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|sc| {
+        for _ in 0..4.min(files.len()) {
+            sc.spawn(|| {
+                crate::load::background();
+                while !stopped() {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(f) = files.get(i) else { break };
+                    let Some(head) = read_file(&f.path, 8192, 0) else {
+                        continue;
+                    };
+                    let (url, st, _) = cache_payload(&head);
+                    if payload_start(&head, st.min(head.len())).is_some() {
+                        out.lock().unwrap_or_else(|e| e.into_inner()).push((i, url));
+                    }
+                }
+            });
+        }
+    });
+    let mut v = out.into_inner().unwrap_or_else(|e| e.into_inner());
+    v.sort_unstable_by_key(|x| x.0);
+    v
+}
+
 /// Önbellek ve indirme kaynağı bulguları (yalnızca içeriği hile / şüpheli olanlar).
 pub fn web_traces(days: i32, stop: Option<&StopFlag>, say: &dyn Fn(&str)) -> (Vec<BrowserHit>, StrList) {
     let stopped = || stop.is_some_and(|f| f.is_set());
@@ -221,22 +249,13 @@ pub fn web_traces(days: i32, stop: Option<&StopFlag>, say: &dyn Fn(&str)) -> (Ve
         let mut budget = 200_000;
         let mut files = Vec::new();
         walk_files(&dir, 3, &mut budget, &|_| false, &mut files);
-        for f in files {
+        files.retain(|f| f.size >= 1024 && f.size <= (96 << 20) && f.mtime >= cutoff);
+        entries += files.len();
+        for (i, url0) in with_payload(&files, &stopped) {
             if stopped() {
                 break;
             }
-            if f.size < 1024 || f.size > (96 << 20) || f.mtime < cutoff {
-                continue;
-            }
-            entries += 1;
-            let Some(head) = read_file(&f.path, 8192, 0) else {
-                continue;
-            };
-            let (url0, st0, _) = cache_payload(&head);
-            if payload_start(&head, st0.min(head.len())).is_none() {
-                // yük (PE / jar / arşiv) girdinin başında ya da anahtarın hemen ardındadır
-                continue;
-            }
+            let f = &files[i];
             let Some(d) = read_file(&f.path, -1, 0) else { continue };
             let (url, st, en) = cache_payload(&d);
             let url = if url.is_empty() { url0 } else { url };

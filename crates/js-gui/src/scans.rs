@@ -41,6 +41,9 @@ impl Tx {
             self.ctx.request_repaint_after(KARE_ARALIGI);
         }
     }
+    pub fn ctx(&self) -> egui::Context {
+        self.ctx.clone()
+    }
     pub fn uyandi_sifirla(&self) {
         self.uyandi.store(false, std::sync::atomic::Ordering::Release);
     }
@@ -67,6 +70,7 @@ pub enum Msg {
         txt: String,
         cur: String,
         files: i64,
+        done: i64,
         flagged: i64,
         archives: i64,
         est_total: i64,
@@ -104,7 +108,7 @@ fn guarded<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     catch_unwind(AssertUnwindSafe(f)).map_err(panic_msg)
 }
 
-fn spawn16(f: impl FnOnce() + Send + 'static) {
+pub fn spawn16(f: impl FnOnce() + Send + 'static) {
     let _ = std::thread::Builder::new().stack_size(16 << 20).spawn(f);
 }
 
@@ -392,6 +396,21 @@ impl App {
         }
     }
 
+    /// Tarama kullanıcı tarafından yarıda kesildi mi (sonuç eksik olabilir).
+    pub fn yarida(&self, p: Page) -> bool {
+        let bayrak = match p {
+            Page::Disk => &self.disk_stop,
+            Page::Client => &self.client_stop,
+            Page::Pf | Page::Evt => &self.app_stop,
+            Page::Dll | Page::Str => &self.dll_stop,
+            Page::Brow => &self.brow_stop,
+            Page::Jrnl => &self.jrnl_stop,
+            Page::Env => &self.env_stop,
+            _ => return false,
+        };
+        self.has_data(p) && !self.is_running(p) && bayrak.is_set()
+    }
+
     pub fn stop_page(&mut self, p: Page) {
         match p {
             Page::Disk => self.disk_stop.set(),
@@ -412,8 +431,8 @@ impl App {
         self.start_log_scan();
         self.start_dev_scan();
         self.start_client_scan();
-        self.start_disk_scan();
-        self.start_dll_scan();
+        self.disk_ac(true);
+        self.dll_ac(self.disk_mod == js_core::disk::DiskMode::Quick);
         self.start_browser_scan();
         self.start_journal_scan();
         self.start_env_scan();
@@ -448,6 +467,7 @@ impl App {
                     txt,
                     cur,
                     files,
+                    done,
                     flagged,
                     archives,
                     est_total,
@@ -455,6 +475,7 @@ impl App {
                 } => {
                     self.disk_ui = crate::app::DiskUi {
                         files,
+                        done,
                         est_total,
                         eta_secs,
                         flagged,
@@ -991,6 +1012,12 @@ impl App {
     }
 
     pub fn start_dll_scan(&mut self) {
+        self.dll_ac(false);
+    }
+
+    /// `diski_atla`: yalnızca çalışan oyuna bakılır. "Tümünü tara" Hızlı moddayken diskteki programlara Genel Tarama
+    /// bakar; DLL taraması aynı diski ikinci kez gezmez.
+    fn dll_ac(&mut self, diski_atla: bool) {
         if self.dll_running {
             return;
         }
@@ -1005,12 +1032,13 @@ impl App {
         let stop = self.dll_stop.clone();
         spawn16(move || {
             let prog = |m: &str| tx.send(Msg::Desc(uslice(m, 150)));
-            let r = guarded(|| js_core::dllscan::scan_dll(&[], false, Some(&prog), Some(&stop))).unwrap_or_else(|e| {
-                DllScanResult {
-                    error: format!("DLL tarama hatası: {}", e),
-                    ..Default::default()
-                }
-            });
+            let r =
+                guarded(|| js_core::dllscan::scan_dll(&[], diski_atla, Some(&prog), Some(&stop))).unwrap_or_else(|e| {
+                    DllScanResult {
+                        error: format!("DLL tarama hatası: {}", e),
+                        ..Default::default()
+                    }
+                });
             tx.send(Msg::Dll(Box::new(r)));
         });
     }
@@ -1084,6 +1112,11 @@ impl App {
     }
 
     pub fn start_disk_scan(&mut self) {
+        self.disk_ac(false);
+    }
+
+    /// `modlar_ayri`: Mod Taraması da çalışıyor, onun baktığı jar'lar burada ikinci kez açılmaz.
+    fn disk_ac(&mut self, modlar_ayri: bool) {
         if self.disk_running {
             return;
         }
@@ -1102,13 +1135,15 @@ impl App {
         self.disk_t0 = Some(std::time::Instant::now());
         self.lbl_disk = (String::new(), 'n');
         self.phase("Genel tarama başladı");
-        let full = self.disk_full;
+        let mode = self.disk_mod;
+        let mods =
+            (modlar_ayri && mode != js_core::disk::DiskMode::Everything).then(|| self.mods_dir.trim().to_string());
         let tx = self.tx.clone();
         let stop = self.disk_stop.clone();
         let istop = self.disk_stop.clone();
         spawn16(move || {
             let r = guarded(|| {
-                let roots = js_core::disk::default_roots(if full { "full" } else { "user" });
+                let roots = js_core::disk::default_roots("full");
                 let ptx = tx.clone();
                 let progress: js_core::disk::DiskProgress = Box::new(move |st: &DiskStats, cur: &str| {
                     ptx.send(Msg::DiskProgress {
@@ -1118,6 +1153,7 @@ impl App {
                         ),
                         cur: cur.to_string(),
                         files: st.files,
+                        done: st.done,
                         flagged: st.flagged,
                         archives: st.archives,
                         est_total: st.est_total,
@@ -1125,6 +1161,14 @@ impl App {
                     });
                 });
                 let mut ds = DiskScanner::new(roots, Some(progress), Some(stop), 0, Vec::new());
+                ds.set_mode(mode);
+                if let Some(m) = &mods {
+                    let mut dirs = js_core::logs::auto_mod_dirs(m);
+                    if js_core::util::is_dir(m) {
+                        dirs.push(m.clone());
+                    }
+                    ds.set_mods_elsewhere(&dirs);
+                }
                 let ftx = tx.clone();
                 ds.set_on_found(Box::new(move |r: &ScanResult| {
                     ftx.send(Msg::DiskFound(Box::new(r.clone())));
@@ -1134,7 +1178,7 @@ impl App {
                     tx.send(Msg::Nav(Page::Disk, "» bütünlük analizi".into(), 'i'));
                     let itx = tx.clone();
                     let iprog = move |m: &str| itx.send(Msg::Desc(uslice(m, 150)));
-                    d.integrity = js_core::forensic::scan_integrity(Some(&iprog), Some(&istop), full);
+                    d.integrity = js_core::forensic::scan_integrity(Some(&iprog), Some(&istop), true);
                     js_core::deep::annotate_timestomp(&mut d.results);
                 }
                 d

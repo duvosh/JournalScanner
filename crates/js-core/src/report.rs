@@ -462,6 +462,12 @@ fn disk_file_lines(d: &DiskResult) -> StrList {
             "  Dosya: {}  |  Klasör: {}  |  Bellekte açılan arşiv: {}  |  Betik/ayar: {}  |  Erişilemeyen: {}  |  Süre: {:.0} sn",
             st.files, st.dirs, st.archives, st.texts, st.denied, d.duration
         ),
+        format!(
+            "  Arama modu : {}  |  İçeriği açılan dosya: {}  |  Mod gereği açılmayan: {}",
+            d.mode.name(),
+            st.opened,
+            st.skipped_rule
+        ),
     ];
     if st.containers != 0 || st.loose_groups != 0 {
         l.push(format!(
@@ -562,8 +568,11 @@ pub fn build_disk_report(d: &DiskResult) -> Report {
     let mut s: StrList = vec![
         format!("GENEL TARAMA KARARI: {}", goster_buyuk(&rep.verdict)),
         format!(
-            "{} dosya tarandı, {} arşiv bellekte açıldı",
-            d.stats.files, d.stats.archives
+            "{} mod: {} dosyanın {} tanesi açıldı, {} arşiv bellekte açıldı",
+            d.mode.name(),
+            d.stats.files,
+            d.stats.opened,
+            d.stats.archives
         ),
         String::new(),
     ];

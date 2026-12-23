@@ -784,6 +784,7 @@ fn exe_has_icon() -> bool {
 }
 
 pub fn run_main(args: Vec<String>) -> i32 {
+    background_thread();
     let (cfg, nopause) = parse_args(&args);
     let mut c = Ctx::new(cfg);
     c.init_console();

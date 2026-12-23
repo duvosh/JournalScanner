@@ -1466,7 +1466,7 @@ impl Ctx {
         hex_bytes(&b)
     }
 
-    fn group_span(t: &Target, alloc_base: u64) -> u64 {
+    pub(crate) fn group_span(t: &Target, alloc_base: u64) -> u64 {
         let (mut lo, mut hi) = (u64::MAX, 0u64);
         for r in &t.regs {
             if r.alloc_base == alloc_base {

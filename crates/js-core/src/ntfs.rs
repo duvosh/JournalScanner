@@ -50,6 +50,12 @@ pub struct Rec {
     pub streams: Vec<Stream>,
     /// $REPARSE_POINT etiketi (0 = yok). WOF sıkıştırması: 0x8000_0017.
     pub reparse_tag: u32,
+    /// Windows dosya öznitelikleri ($STANDARD_INFORMATION).
+    pub attrs: u32,
+    /// Dosyanın öteki adları (sabit bağlantılar): (üst kayıt, üst sıra no, ad).
+    pub links: Vec<(u64, u16, String)>,
+    /// Bu kayıtta yalnızca kısa (8.3) ad var; uzun ad uzantı kaydındadır.
+    pub short_name: bool,
 }
 
 /// Adlandırılmış $DATA akışı.
@@ -182,7 +188,10 @@ pub fn parse_record(r: &[u8], num: u64) -> Option<Rec> {
             let vo = u16::from_le_bytes([a[20], a[21]]) as usize;
             let v = a.get(vo..vo + vl).unwrap_or(&[]);
             match ty {
-                0x10 if v.len() >= 32 => rec.si = times_at(v, 0),
+                0x10 if v.len() >= 32 => {
+                    rec.si = times_at(v, 0);
+                    rec.attrs = v.get(32..36).map(rd32).unwrap_or(0);
+                }
                 0x20 => {
                     let mut i = 0;
                     while i + 26 <= v.len() {
@@ -204,16 +213,28 @@ pub fn parse_record(r: &[u8], num: u64) -> Option<Rec> {
                         0 => 1,
                         _ => 2,
                     };
-                    if pri < best_ns && v.len() >= 66 + nl * 2 {
-                        best_ns = pri;
+                    let better = pri < best_ns;
+                    if (better || pri < 2) && v.len() >= 66 + nl * 2 {
                         let w: Vec<u16> = v[66..66 + nl * 2]
                             .as_chunks::<2>()
                             .0
                             .iter()
                             .map(|c| u16::from_le_bytes(*c))
                             .collect();
-                        rec.name = String::from_utf16_lossy(&w);
+                        let name = String::from_utf16_lossy(&w);
                         let pref = rd64(v);
+                        if !better {
+                            rec.links.push((pref & 0xFFFF_FFFF_FFFF, (pref >> 48) as u16, name));
+                            off += len;
+                            continue;
+                        }
+                        if best_ns < 2 {
+                            let old = std::mem::take(&mut rec.name);
+                            rec.links.push((rec.parent, rec.parent_seq, old));
+                        }
+                        best_ns = pri;
+                        rec.short_name = pri == 2;
+                        rec.name = name;
                         rec.parent = pref & 0xFFFF_FFFF_FFFF;
                         rec.parent_seq = (pref >> 48) as u16;
                         rec.fname = times_at(v, 8);
@@ -234,6 +255,9 @@ pub fn parse_record(r: &[u8], num: u64) -> Option<Rec> {
                 0xC0 if v.len() >= 4 => rec.reparse_tag = rd32(v),
                 _ => {}
             }
+        } else if nonres && ty == 0x20 {
+            // Öznitelik listesi kayda sığmamış (çok sayıda sabit bağlantı): içeriği okunmaz, varlığı işaretlenir.
+            rec.attr_list.push((0x20, 0));
         } else if nonres && ty == 0x80 && name_len == 0 && a.len() >= 64 {
             let start_vcn = rd64(&a[16..]);
             let ro = u16::from_le_bytes([a[32], a[33]]) as usize;
@@ -810,6 +834,20 @@ mod tests {
         r[510..512].copy_from_slice(&[0xCD, 0xAB]);
         r[1022..1024].copy_from_slice(&[0xCD, 0xAB]);
         r
+    }
+
+    #[test]
+    fn nonresident_attribute_list_is_marked() {
+        let mut r = vec![0u8; 1024];
+        r[..4].copy_from_slice(b"FILE");
+        r[20] = 56;
+        r[22] = 1;
+        r[24..28].copy_from_slice(&136u32.to_le_bytes());
+        r[56..60].copy_from_slice(&0x20u32.to_le_bytes());
+        r[60..64].copy_from_slice(&72u32.to_le_bytes());
+        r[64] = 1;
+        r[128..132].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        assert_eq!(parse_record(&r, 50).unwrap().attr_list, [(0x20, 0)]);
     }
 
     #[test]

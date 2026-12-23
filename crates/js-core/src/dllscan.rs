@@ -442,6 +442,9 @@ pub fn scan_dll(
     use std::process::{Command, Stdio};
     use std::time::Duration;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+
+    crate::load::background();
 
     let mut r = DllScanResult::default();
     let tool = dll_tool_path();
@@ -468,7 +471,7 @@ pub fn scan_dll(
     }
     cmd.current_dir(path_dirname(&tool));
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
 
     if let Some(p) = progress {
         p("DLL / yerel modül tarayıcı çalışıyor...");
