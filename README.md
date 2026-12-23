@@ -34,10 +34,8 @@ Program `target\release\JournalScanner.exe` olarak çıkar.
 ## Emeği geçenler
 
 - [Jestron](https://github.com/jesthub25): ana geliştirici, fikir
-- [duvo](https://github.com/duvofan): Rust portu, arayüz
+- [duvo](https://github.com/duvosh): Rust portu, arayüz
 
 ## Lisans
 
-Copyright (C) 2026 jestron
-
-[GPL-3.0](LICENSE). Kullanabilir, dağıtabilir ve değiştirebilirsiniz. Değiştirip dağıtırsanız kaynak kodunu da aynı lisansla açmanız, telif satırlarını korumanız ve değişiklik yaptığınızı belirtmeniz gerekir.
+[GPL-3.0](LICENSE)
