@@ -57,8 +57,6 @@ pub struct App {
     pub rx: Receiver<Msg>,
     pub is_admin: bool,
     pub show_about: bool,
-    pub icon_big: Option<egui::TextureHandle>,
-    pub gh_tex: Option<egui::TextureHandle>,
     pub confirm_clear: bool,
     pub learn_n: usize,
 
@@ -155,8 +153,6 @@ impl App {
             rx,
             is_admin: is_admin(),
             show_about: false,
-            icon_big: png_texture(&cc.egui_ctx, "icon_big", include_bytes!("../assets/icon.png"), 96),
-            gh_tex: png_texture(&cc.egui_ctx, "github", include_bytes!("../assets/github.png"), 0),
             confirm_clear: false,
             learn_n: 0,
             ui: crate::arayuz::Arayuz::new(cc),
@@ -661,54 +657,11 @@ impl App {
     }
 
     fn about_window(&mut self, ctx: &egui::Context) {
-        let kapat = crate::about::show(
-            ctx,
-            self.icon_big.as_ref(),
-            self.gh_tex.as_ref(),
-            env!("CARGO_PKG_VERSION"),
-            env!("JS_DERLEME"),
-        );
+        let kapat = crate::about::show(ctx, env!("CARGO_PKG_VERSION"), env!("JS_DERLEME"));
         if kapat {
             self.show_about = false;
         }
     }
-}
-
-fn png_texture(ctx: &egui::Context, ad: &str, png: &[u8], boy: usize) -> Option<egui::TextureHandle> {
-    let d = eframe::icon_data::from_png_bytes(png).ok()?;
-    let (w, h) = (d.width as usize, d.height as usize);
-    let img = if boy > 0 && boy < w && w == h {
-        let mut rgba = vec![0u8; boy * boy * 4];
-        for y in 0..boy {
-            for x in 0..boy {
-                let (x0, x1) = (x * w / boy, ((x + 1) * w / boy).max(x * w / boy + 1));
-                let (y0, y1) = (y * h / boy, ((y + 1) * h / boy).max(y * h / boy + 1));
-                let (mut r, mut g, mut b, mut a, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
-                for yy in y0..y1 {
-                    for xx in x0..x1 {
-                        let i = (yy * w + xx) * 4;
-                        let al = d.rgba[i + 3] as u32;
-                        r += d.rgba[i] as u32 * al;
-                        g += d.rgba[i + 1] as u32 * al;
-                        b += d.rgba[i + 2] as u32 * al;
-                        a += al;
-                        n += 1;
-                    }
-                }
-                let o = (y * boy + x) * 4;
-                if let (Some(rr), Some(gg), Some(bb)) = (r.checked_div(a), g.checked_div(a), b.checked_div(a)) {
-                    rgba[o] = rr as u8;
-                    rgba[o + 1] = gg as u8;
-                    rgba[o + 2] = bb as u8;
-                    rgba[o + 3] = (a / n) as u8;
-                }
-            }
-        }
-        egui::ColorImage::from_rgba_unmultiplied([boy, boy], &rgba)
-    } else {
-        egui::ColorImage::from_rgba_unmultiplied([w, h], &d.rgba)
-    };
-    Some(ctx.load_texture(ad, img, egui::TextureOptions::LINEAR))
 }
 
 pub fn fmt_n(n: i64) -> String {

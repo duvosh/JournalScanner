@@ -449,6 +449,10 @@ impl App {
                 c.set_opacity(1.0 - t);
                 kay = -14.0 * t * t;
             }
+            // Bilgi ekranı çerçevesizdir; arkasında yalnızca halka kalır.
+            if self.show_about {
+                c.set_opacity(0.0);
+            }
             c.with_visual_transform(
                 egui::emath::TSTransform::from_translation(vec2(0.0, kay)),
                 |ui| match self.ui.ekran {
@@ -465,12 +469,15 @@ impl App {
             if engelli {
                 b.disable();
             }
+            if self.show_about {
+                b.set_opacity(0.0);
+            }
             self.cubuk(&mut b, alt);
             crate::pencere::dugmeler(ui, tum);
         });
         crate::pencere::kenarlar(ctx);
         self.ui.yaziliydi = ctx.wants_keyboard_input();
-        if self.ui.menu_acik {
+        if self.ui.menu_acik && !self.show_about {
             self.menu(ctx);
         }
         if simdi < self.ui.canli || self.ui.hedef.is_some() || self.ui.ucus.is_some() {
