@@ -35,6 +35,7 @@ pub mod regf;
 pub mod report;
 pub mod rx;
 pub mod selfid;
+pub mod seviye;
 pub mod trusted;
 pub mod util;
 pub mod verify;

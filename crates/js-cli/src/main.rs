@@ -35,11 +35,17 @@ fn jesc(s: &str) -> String {
 fn res_json(r: &ScanResult) -> String {
     let mut keys: Vec<&str> = r.findings.iter().map(|f| f.key.as_str()).collect();
     keys.sort();
+    let k = js_core::seviye::karar(r);
+    let etiket: Vec<String> = k.etiketler.iter().map(|e| jesc(e)).collect();
     let mut o = format!(
-        "{{\"file\":{},\"verdict\":{},\"rank\":{},\"classes\":{},\"keys\":[",
+        "{{\"file\":{},\"verdict\":{},\"rank\":{},\"seviye\":{},\"sebep\":{},\"durum\":{},\"etiketler\":[{}],\"classes\":{},\"keys\":[",
         jesc(&r.file),
         jesc(&r.verdict),
         r.rank,
+        jesc(k.seviye.kod()),
+        jesc(&k.sebep),
+        jesc(k.durum.kod()),
+        etiket.join(","),
         r.class_count
     );
     for (i, k) in keys.iter().enumerate() {

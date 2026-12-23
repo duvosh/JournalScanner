@@ -218,6 +218,14 @@ static CONCEPT_TR: &[(&str, &str)] = &[
         "X_MODIFY_VALUE",
         "Mixin ile Minecraft kodundaki sabit bir sayıyı değiştiriyor.",
     ),
+    (
+        "X_REACH_VALUE",
+        "Nişangâh menzilini büyütüyor ya da nişangâhın gösterdiği hedefi değiştiriyor.",
+    ),
+    (
+        "X_NEW_POS_PKT",
+        "Kodla konum taşıyan bir hareket paketi üretip sunucuya gönderiyor.",
+    ),
     ("X_MOVE_KEYS", "Hareket tuşlarını (W A S D) kullanıyor."),
     ("X_NET_RECEIVER", "Sunucudan gelen paketleri dinliyor."),
     ("X_NEW_BLOCKHIT", "Kodla yeni bir 'bloğa bakıyorum' sonucu üretiyor."),

@@ -93,7 +93,14 @@ Bulgular yalnızca **işleve** göre adlandırılır (ne yaptığı: geri tepme 
 
 **Önemli:** "Şüpheli" bir sonuç, tek başına birinin hile kullandığı anlamına gelmez. Alt paneldeki açıklamayı okuyup karar verin.
 
-**Kesinlik kuralı:** Program, bir dosya hakkında emin olmadan "Kesin hile" demez. Menzil, geri tepme, otomatik vuruş gibi hile davranışları meşru modlarda da görülebilir (ölçek, savaş, görüntü modları). Bu yüzden böyle bir davranış tek başına bulunursa sonuç **Şüpheli** olur; "Kesin hile" için aynı dosyada ikinci, bağımsız bir kanıt gerekir.
+**Kesinlik kuralı:** Program, bir dosya hakkında emin olmadan "Kesin hile" demez. Masum bir açıklaması olmayan işlevler (çevredeki oyunculara otomatik saldırı, nişana girene otomatik vuruş, otomatik kristal patlatma) tek başına **Kesin hile**dir. Menzil, geri tepme, yavaşlamama gibi davranışlar meşru modlarda da görülebilir; böyle tek bir işaret **Bilgi** olarak yazılır ve hile sayılmaz. **Şüpheli** için aynı dosyada birbirinden bağımsız en az iki işaret (ya da bütün işi o davranış olan küçük bir mod) gerekir.
+
+**Seviye, sebep ve durum:** Dosya ayrıntısında ve kaydedilen raporda her dosya için şu satırlar yazar:
+
+- **Seviye:** Kesin hile, Hile izi, Kurala bağlı, Şüpheli, Bilgi ya da Temiz. "Kurala bağlı", tablodaki **Yasaklı işlev** ile aynı şeydir. "Hile izi", içeriği hile olduğu kanıtlanan ama silinmiş ya da kapatılmış dosyadır; yalnızca dosya adına bakılarak verilmez.
+- **Sebep:** Kararın tek cümlelik nedeni ("Kesin hile, çünkü kodunda nişan alınan rakibe otomatik vuruş (TriggerBot) var.").
+- **Durum:** Dosya mods klasöründe açık mı, kapatılmış mı, silinmiş mi, başka yerde mi.
+- **Etiket:** "İncelenemedi" (dosya açılamadı ya da bir kısmı okunamadı; temiz demek değildir) ve "İz silinmiş". Bunlar seviye değildir.
 
 **Doğrulama (sınıfın tamamı okunur):** Oyuncu eylemi sayılan bir kod bulunduğunda (elytra kalkışı, zıplama, bakış çevirme, uçma yetkisi, adım yüksekliği gibi) program yalnızca o çağrıya bakmaz. Bulgunun geçtiği sınıfın bytecode'u baştan sona okunur ve çağrının **kim üzerinde** ve **hangi bağlamda** yapıldığı çıkarılır:
 - Oyuncunun kendisi (`MinecraftClient.player`) ya da oyuncu sınıfına uygulanan mixin üzerindeyse eylem gerçektir; bulgunun altında `doğrulama: OYUNCUNUN KENDİSİ üzerinde ...` satırı yazar.

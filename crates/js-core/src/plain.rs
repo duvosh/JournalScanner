@@ -55,6 +55,12 @@ fn engine_summary(key: &str, category: &str) -> Option<&'static str> {
 
 /// Bir bulgunun herkesin anlayacağı tek cümlelik özeti.
 pub fn finding_summary(f: &Finding) -> String {
+    if f.category == "BILGI" && f.explain.contains(crate::jar::WEAK_NOTE) {
+        let name = signature_label(&f.key).unwrap_or(f.label.as_str());
+        return format!(
+            "Bilgi amaçlı: '{name}' işlevine benzeyen tek bir işaret var; meşru modlarda da görülür, hile sayısına girmez."
+        );
+    }
     if f.category == "BILGI" {
         return "Bilgi amaçlı; karara katılmadı (dosyanın ne olduğu içerikten doğrulandı).".to_string();
     }
@@ -69,7 +75,7 @@ pub fn finding_summary(f: &Finding) -> String {
         ),
         "YASAKLI_ISLEV" => format!("Sunucuda yasak olan bir işlev var: {}.", name),
         "SUPHELI" => format!(
-            "Kod, '{}' hilesine benzer bir şey yapıyor; ama meşru modlar da bunu yapabildiği ve dosyada ikinci bir kanıt olmadığı için kesin sayılmadı. Elle kontrol edin.",
+            "Kod, '{}' hilesine benzer bir şey yapıyor; ama meşru modlar da bunu yapabildiği için kesin sayılmadı. Elle kontrol edin.",
             name
         ),
         _ => f.label.clone(),
@@ -157,7 +163,12 @@ pub fn verdict_summary(r: &ScanResult) -> String {
             }
         }
         _ => {
-            if r.findings.iter().any(|f| f.category == "BILGI") {
+            if r.findings
+                .iter()
+                .any(|f| f.category == "BILGI" && f.explain.contains(crate::jar::WEAK_NOTE))
+            {
+                "Temiz sayılır: yalnızca tek bir zayıf işaret var, hile sayısına girmez.".to_string()
+            } else if r.findings.iter().any(|f| f.category == "BILGI") {
                 "Temiz: bazı bulgular var ama dosyanın ne olduğu içerikten doğrulandı, karara katılmadı.".to_string()
             } else {
                 String::new()

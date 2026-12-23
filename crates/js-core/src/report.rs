@@ -80,6 +80,15 @@ pub fn mod_lines(r: &ScanResult, indent: &str) -> StrList {
     if !ozet.is_empty() {
         l.push(format!("{ind}  Özet     : {}", ozet));
     }
+    if ind.is_empty() || r.rank > 0 {
+        let k = crate::seviye::karar(r);
+        l.push(format!("{ind}  Seviye   : {}", k.seviye.ad()));
+        l.push(format!("{ind}  Sebep    : {}", k.sebep));
+        l.push(format!("{ind}  Durum    : {}", k.durum.ad()));
+        if !k.etiketler.is_empty() {
+            l.push(format!("{ind}  Etiket   : {}", k.etiketler.join(", ")));
+        }
+    }
     l.push(format!("{ind}  Yol      : {}", r.file));
     for n in &r.notes {
         if starts(n, "Konum:") {

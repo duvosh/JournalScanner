@@ -279,6 +279,24 @@ impl<'a> Pool<'a> {
             _ => None,
         }
     }
+    fn class_at(&self, i: u16) -> Option<String> {
+        matches!(self.e.get(i as usize), Some(Cp::Class(_))).then(|| self.class(i))
+    }
+    /// Komut sayısal bir sabit yüklüyorsa değeri.
+    fn num_const(&self, code: &[u8], ins: (usize, u8, usize)) -> Option<f64> {
+        let (p, op, _) = ins;
+        let real = |i: u16| match self.e.get(i as usize) {
+            Some(Cp::Real(v)) => Some(*v),
+            _ => None,
+        };
+        match op {
+            0x0b..=0x0d => Some(f64::from(op - 0x0b)),
+            0x0e | 0x0f => Some(f64::from(op - 0x0e)),
+            0x12 => real(u16::from(code[p + 1])),
+            0x13 | 0x14 => real(u16::from_be_bytes([code[p + 1], code[p + 2]])),
+            _ => None,
+        }
+    }
     fn nat_desc(&self, i: u16) -> String {
         // invokedynamic: (bsm, nat)
         match self.e.get(i as usize) {
@@ -1393,6 +1411,265 @@ pub fn cancel_gates(data: &[u8], mname: &str, mdesc: &str, need_pkt: bool) -> Op
     )
 }
 
+/// Statik koleksiyon / alan okumaları arasında yalnızca `ok(sahip, ad)` koşulunu sağlayan statik `boolean`
+/// alanlara bakar: iptale (cancel / setReturnValue) giden HER yol böyle bir alanın `true` dalından geçiyorsa
+/// bu alanları döndürür. Tek bir koşulsuz (ya da başka koşula bağlı) iptal varsa `None`.
+pub fn cancel_static_gates(
+    data: &[u8],
+    mname: &str,
+    mdesc: &str,
+    ok: &dyn Fn(&str, &str) -> bool,
+) -> Option<Vec<(String, String)>> {
+    let pr = parse(data)?;
+    let m = pr.raws.iter().find(|m| m.name == mname && m.desc == mdesc)?;
+    let (cs, cl) = m.code?;
+    let code = &data[cs..cs + cl];
+    let ins = decode(code)?;
+    let at: HashMap<usize, usize> = ins.iter().enumerate().map(|(i, x)| (x.0, i)).collect();
+    let mut fields: Vec<(String, String)> = Vec::new();
+    // dallanma komutu sırası -> doğru ardıl konumu
+    let mut gate_at: HashMap<usize, usize> = HashMap::new();
+    for (i, &(p, op, _)) in ins.iter().enumerate() {
+        if op != 0xb2 {
+            continue;
+        }
+        let Some((o, n, d)) = pr.pool.member(u16::from_be_bytes([code[p + 1], code[p + 2]])) else {
+            continue;
+        };
+        if d != "Z" || !ok(&o, &n) {
+            continue;
+        }
+        let Some(&(bp, bop, bl)) = ins.get(i + 1) else { continue };
+        if bop != 0x99 && bop != 0x9a {
+            continue;
+        }
+        let tgt = (bp as i64 + i16::from_be_bytes([code[bp + 1], code[bp + 2]]) as i64) as usize;
+        gate_at.insert(i + 1, if bop == 0x99 { bp + bl } else { tgt });
+        if !fields.iter().any(|f| f.0 == o && f.1 == n) {
+            fields.push((o, n));
+        }
+    }
+    if fields.is_empty() {
+        return None;
+    }
+    // Akış: her yol en az bir alanın doğru dalından geçti mi (birleşimde: hepsi).
+    let mut fact: Vec<Option<bool>> = vec![None; ins.len()];
+    let mut work: Vec<usize> = Vec::new();
+    let put = |idx: usize, f: bool, fact: &mut [Option<bool>], work: &mut Vec<usize>| {
+        let nf = fact[idx].map_or(f, |o| o && f);
+        if fact[idx] != Some(nf) {
+            fact[idx] = Some(nf);
+            work.push(idx);
+        }
+    };
+    put(0, false, &mut fact, &mut work);
+    for h in &m.handlers {
+        if let Some(&i) = at.get(h) {
+            put(i, false, &mut fact, &mut work);
+        }
+    }
+    let mut steps = 0usize;
+    while let Some(i) = work.pop() {
+        steps += 1;
+        if steps > 200_000 {
+            return None;
+        }
+        let Some(f) = fact[i] else { continue };
+        let (p, op, l) = ins[i];
+        for sp in succs(code, p, op, l)? {
+            let &j = at.get(&sp)?;
+            put(j, f || gate_at.get(&i) == Some(&sp), &mut fact, &mut work);
+        }
+    }
+    let mut any = false;
+    for (i, &(p, op, _)) in ins.iter().enumerate() {
+        if !matches!(op, 0xb6 | 0xb9) {
+            continue;
+        }
+        let Some((o, n, _)) = pr.pool.member(u16::from_be_bytes([code[p + 1], code[p + 2]])) else {
+            continue;
+        };
+        if CI_TYPES.contains(&o.as_str()) && (n == "cancel" || n == "setReturnValue") {
+            match fact[i] {
+                Some(true) => any = true,
+                Some(false) => return None,
+                None => {}
+            }
+        }
+    }
+    any.then_some(fields)
+}
+
+/// İşleyicinin tek etkisi hedef metodun sonucunu `false` yapmak mı: her `setReturnValue` çağrısına sabit
+/// `false` veriliyor, düz `cancel()` yok. (Kalkışı yalnızca engelleyen / geciktiren kod, kalkışı başlatmaz.)
+pub fn only_returns_false(data: &[u8], mname: &str, mdesc: &str) -> bool {
+    let f = || -> Option<bool> {
+        let pr = parse(data)?;
+        let m = pr.raws.iter().find(|m| m.name == mname && m.desc == mdesc)?;
+        let (cs, cl) = m.code?;
+        let code = &data[cs..cs + cl];
+        let ins = decode(code)?;
+        let mut any = false;
+        for (i, &(p, op, _)) in ins.iter().enumerate() {
+            if !matches!(op, 0xb6 | 0xb9) {
+                continue;
+            }
+            let (o, n, _) = pr.pool.member(u16::from_be_bytes([code[p + 1], code[p + 2]]))?;
+            if !CI_TYPES.contains(&o.as_str()) {
+                continue;
+            }
+            match n.as_str() {
+                "cancel" => return Some(false),
+                "setReturnValue" => {
+                    // iconst_0; Boolean.valueOf; setReturnValue
+                    if i < 2 || ins[i - 2].1 != 0x03 || ins[i - 1].1 != 0xb8 {
+                        return Some(false);
+                    }
+                    let q = ins[i - 1].0;
+                    let (bo, bn, _) = pr.pool.member(u16::from_be_bytes([code[q + 1], code[q + 2]]))?;
+                    if bo != "java/lang/Boolean" || bn != "valueOf" {
+                        return Some(false);
+                    }
+                    any = true;
+                }
+                _ => {}
+            }
+        }
+        Some(any)
+    };
+    f().unwrap_or(false)
+}
+
+/// Menzil / uzaklık değeri döndüren bir mixin işleyicisinin değere ne yaptığı.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ReachEffect {
+    /// Menzille ilgisi yok (sayı döndürmüyor) ya da özgün değeri / sunucunun gönderdiği özniteliği kullanıyor.
+    None,
+    /// Oyunun kendi menzilinden büyük sabit bir değer döndürüyor.
+    Fixed(f64),
+    /// Değeri ayardan / hesaplayarak değiştiriyor.
+    Scaled,
+    /// Nişangâh sonucunun kendisini (hedef) başka bir nesneyle değiştiriyor.
+    Target,
+}
+
+const HIT_TYPES: &[&str] = &[
+    "Lnet/minecraft/class_239;",
+    "Lnet/minecraft/class_3965;",
+    "Lnet/minecraft/class_3966;",
+    "Lnet/minecraft/util/hit/HitResult;",
+    "Lnet/minecraft/util/hit/BlockHitResult;",
+    "Lnet/minecraft/util/hit/EntityHitResult;",
+    "Lnet/minecraft/world/phys/HitResult;",
+    "Lnet/minecraft/world/phys/BlockHitResult;",
+    "Lnet/minecraft/world/phys/EntityHitResult;",
+];
+/// Oyunun en büyük hayatta kalma menzili (blok); bundan büyük sabitler menzili uzatır.
+const VANILLA_REACH: f64 = 4.5;
+
+/// İşleyicinin menzile etkisi. `attr`: sunucunun gönderdiği varlık özniteliğini okuyan üye adları.
+/// Değer başka bir metotta hesaplanıyorsa `look(sahip, ad, tanımlayıcı)` ile (jar içinden) izlenir.
+pub fn reach_effect<'x>(
+    data: &'x [u8],
+    mname: &str,
+    mdesc: &str,
+    attr: &dyn Fn(&str) -> bool,
+    look: &dyn Fn(&str) -> Option<&'x [u8]>,
+) -> Option<ReachEffect> {
+    let (_, ret) = split_desc(mdesc);
+    if HIT_TYPES.contains(&ret.as_str()) {
+        return Some(ReachEffect::Target);
+    }
+    if ret != "D" && ret != "F" {
+        return Some(ReachEffect::None);
+    }
+    let mut cur: (&[u8], String, String) = (data, mname.to_string(), mdesc.to_string());
+    for _ in 0..4 {
+        let (d, mn, md) = (&cur.0, cur.1.as_str(), cur.2.as_str());
+        let pr = parse(d)?;
+        let m = pr.raws.iter().find(|m| m.name == mn && m.desc == md)?;
+        let (cs, cl) = m.code?;
+        let code = &d[cs..cs + cl];
+        let ins = decode(code)?;
+        let mut arith = false;
+        let mut own_value = false;
+        let mut delegate: Option<(String, String, String)> = None;
+        for (i, &(p, op, l)) in ins.iter().enumerate() {
+            match op {
+                // f/d toplama, çıkarma, çarpma, bölme
+                0x62 | 0x63 | 0x66 | 0x67 | 0x6a | 0x6b | 0x6e | 0x6f => arith = true,
+                0xae | 0xaf if i > 0 => {
+                    if let Some(v) = pr.pool.num_const(code, ins[i - 1]) {
+                        if v > VANILLA_REACH && v < 1.0e6 {
+                            return Some(ReachEffect::Fixed(v));
+                        }
+                    }
+                }
+                0xb2 | 0xb4 => {
+                    if let Some((o, _, fd)) = pr.pool.member(u16::from_be_bytes([code[p + 1], code[p + 2]])) {
+                        own_value |= own_class(&o) && (fd == "D" || fd == "F");
+                    }
+                }
+                0xb6 | 0xb8 | 0xb9 if l >= 3 => {
+                    let (o, n, dd) = pr.pool.member(u16::from_be_bytes([code[p + 1], code[p + 2]]))?;
+                    if attr(&n) {
+                        return Some(ReachEffect::None);
+                    }
+                    let (ps, r) = split_desc(&dd);
+                    if own_class(&o) && matches!(r.as_str(), "D" | "F" | "Ljava/lang/Double;" | "Ljava/lang/Float;") {
+                        if ps.iter().any(|t| t == "D" || t == "F") {
+                            delegate = Some((o, n, dd));
+                        } else {
+                            own_value = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some((o, n, dd)) = delegate {
+            let Some(nd) = look(&o) else {
+                // Değer dosyada olmayan bir kütüphanede hesaplanıyor: arttığına dair kanıt yok.
+                return Some(ReachEffect::None);
+            };
+            cur = (nd, n, dd);
+            continue;
+        }
+        return Some(if arith || own_value {
+            ReachEffect::Scaled
+        } else {
+            ReachEffect::None
+        });
+    }
+    Some(ReachEffect::Scaled)
+}
+
+/// Metot gövdesinde `instanceof <modun kendi sınıfı>` denetimi var mı ve bu denetim `call` adlı ilk çağrıdan
+/// önce mi: çağrı yalnızca modun kendi türündeki bir nesne (ör. modun eklediği elytra) için yapılıyor.
+pub fn own_type_guard(data: &[u8], mname: &str, mdesc: &str, call: &dyn Fn(&str) -> bool) -> Option<String> {
+    let pr = parse(data)?;
+    let m = pr.raws.iter().find(|m| m.name == mname && m.desc == mdesc)?;
+    let (cs, cl) = m.code?;
+    let code = &data[cs..cs + cl];
+    let ins = decode(code)?;
+    let mut guard: Option<String> = None;
+    for (i, &(p, op, l)) in ins.iter().enumerate() {
+        if op == 0xc1 {
+            let c = pr.pool.class_at(u16::from_be_bytes([code[p + 1], code[p + 2]]))?;
+            // hemen ardından "değilse atla" dalı
+            if own_class(&c) && ins.get(i + 1).is_some_and(|x| x.1 == 0x99) && guard.is_none() {
+                guard = Some(c);
+            }
+        } else if matches!(op, 0xb6..=0xb9) && l >= 3 {
+            let (_, n, _) = pr.pool.member(u16::from_be_bytes([code[p + 1], code[p + 2]]))?;
+            if call(&n) {
+                return guard;
+            }
+        }
+    }
+    None
+}
+
 /// Oyuncuya hız / itme uygulayan metotlar.
 const VELOCITY_SETTERS: &[&str] = &[
     "method_18799",
@@ -1891,6 +2168,8 @@ pub(crate) mod testkit {
     #[derive(Default)]
     pub(crate) struct Cb {
         cp: Vec<Vec<u8>>,
+        /// Alanlar (`build_ex`): ad, tanımlayıcı, ek açıklamalar.
+        pub(crate) fields: Vec<(&'static str, &'static str, Vec<Vec<u8>>)>,
     }
     impl Cb {
         pub(crate) fn add(&mut self, b: Vec<u8>) -> u16 {
@@ -1935,6 +2214,16 @@ pub(crate) mod testkit {
             let mut b = vec![4u8];
             b.extend_from_slice(&v.to_bits().to_be_bytes());
             self.add(b)
+        }
+        pub(crate) fn double(&mut self, v: f64) -> u16 {
+            let mut b = vec![6u8];
+            b.extend_from_slice(&v.to_bits().to_be_bytes());
+            let i = self.add(b);
+            // double sabiti havuzda iki yer kaplar
+            if self.cp.len() == i as usize {
+                self.cp.push(Vec::new());
+            }
+            i
         }
         pub(crate) fn int(&mut self, v: i32) -> u16 {
             let mut b = vec![3u8];
@@ -2018,6 +2307,17 @@ pub(crate) mod testkit {
             if !class_anns.is_empty() {
                 self.ann_attr(class_anns, &mut cattr);
             }
+            let fields = std::mem::take(&mut self.fields);
+            let mut fout: Vec<u8> = (fields.len() as u16).to_be_bytes().to_vec();
+            for (n, d, anns) in &fields {
+                fout.extend_from_slice(&[0, 9]);
+                fout.extend_from_slice(&self.utf(n).to_be_bytes());
+                fout.extend_from_slice(&self.utf(d).to_be_bytes());
+                fout.extend_from_slice(&(u16::from(!anns.is_empty())).to_be_bytes());
+                if !anns.is_empty() {
+                    self.ann_attr(anns, &mut fout);
+                }
+            }
             let mut out = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52];
             out.extend_from_slice(&((self.cp.len() + 1) as u16).to_be_bytes());
             for e in &self.cp {
@@ -2026,7 +2326,8 @@ pub(crate) mod testkit {
             out.extend_from_slice(&[0, 0x21]);
             out.extend_from_slice(&this_c.to_be_bytes());
             out.extend_from_slice(&sup_c.to_be_bytes());
-            out.extend_from_slice(&[0, 0, 0, 0]);
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(&fout);
             out.extend_from_slice(&(methods.len() as u16).to_be_bytes());
             for (i, (_, _, acc, ml, code, anns)) in methods.iter().enumerate() {
                 out.extend_from_slice(&acc.to_be_bytes());

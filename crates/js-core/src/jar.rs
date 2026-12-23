@@ -128,6 +128,8 @@ pub struct ScanResult {
     /// Gizleme belirtileri (şifreli kod, gizli sınıf, sahte Fabric modülü, uzantı değiştirme):
     /// tek başına kanıt değildir, notlara taşınmadan önce Private sınıflandırması için saklanır.
     pub hide: StrList,
+    /// Zayıf işaret aileleri (tek başına kanıt değil); üst dosya bunları birlikte tartar.
+    pub weak: StrList,
 }
 impl Default for ScanResult {
     fn default() -> Self {
@@ -156,6 +158,7 @@ impl Default for ScanResult {
             text_encoded: String::new(),
             also_at: Vec::new(),
             hide: Vec::new(),
+            weak: Vec::new(),
         }
     }
 }
@@ -660,6 +663,27 @@ const MODIFY_ANN: &[&str] = &[
     "ModifyExpressionValue",
     "ModifyVariable",
 ];
+/// Kapsayan metodun kendisini değil, içindeki bir çağrıyı (`@At(target)`) değiştiren ek açıklamalar.
+const CALL_SITE_ANN: &[&str] = &[
+    "ModifyArg",
+    "ModifyArgs",
+    "Redirect",
+    "ModifyExpressionValue",
+    "WrapOperation",
+    "WrapWithCondition",
+];
+/// Ses ve parçacık türleri: bunları taşıyan bir çağrı oyuncunun hareketine / hızına etki etmez.
+const EFFECT_TYPES: &[&str] = &[
+    "net/minecraft/class_3414;",
+    "net/minecraft/class_2394;",
+    "net/minecraft/sound/SoundEvent;",
+    "net/minecraft/particle/ParticleEffect;",
+    "net/minecraft/sounds/SoundEvent;",
+    "net/minecraft/core/particles/ParticleOptions;",
+    "net/minecraft/client/sound/",
+    "net/minecraft/client/sounds/",
+    "net/minecraft/class_1144;",
+];
 const MODIFYING: &[&str] = &[
     "@Inject(cancellable)",
     "@Redirect",
@@ -694,6 +718,11 @@ struct Hook {
     /// Yalnızca gözlem: iptal edemeyen @Inject, hedef metodun SONUNDA (TAIL / RETURN) çalışıyor;
     /// hedef metodun işleyişini değiştiremez.
     observe: bool,
+    /// Bu kanca adı yalnızca bir konum / kap: değiştirilen şey bu üye değil. `@ModifyVariable` ve
+    /// `@ModifyConstant` için `@At(target)` yalnızca "şu çağrıdan önce" demektir; çağrı noktası değiştiren
+    /// ek açıklamalarda (`@ModifyArg`, `@Redirect` ...) `@At` ses / parçacık çağrısını gösteriyorsa kapsayan
+    /// metodun kendisi değişmez.
+    place_only: bool,
 }
 type Access = Hook;
 
@@ -735,6 +764,10 @@ struct ClassEv {
     vnotes: StrList,
     /// Doğrulama: gerçek oyuncu eylemi olduğu görülen erişimler (üye adı, açıklama).
     vconf: Vec<(String, String)>,
+    /// Nişangâh hesabındaki değeri değiştiren işleyicilerin doğrulanmış etkisi: (işleyici, açıklama).
+    reach: Vec<(String, String)>,
+    /// `@Rule` ek açıklamalı ayar alanları (Carpet kuralı: değeri sunucu belirler).
+    rule_fields: StrList,
 }
 impl ClassEv {
     fn new() -> ClassEv {
@@ -766,6 +799,8 @@ impl ClassEv {
             wconst: BTreeMap::new(),
             vnotes: Vec::new(),
             vconf: Vec::new(),
+            reach: Vec::new(),
+            rule_fields: Vec::new(),
         }
     }
 }
@@ -1024,6 +1059,204 @@ fn apply_prediction_dedup(evp: &mut [EvP], classes: &[(String, Bytes)]) {
                     why.join("; ")
                 )
             });
+        }
+    }
+}
+
+/// Dünya geometrisi / çarpışma sorguları: kalkışı bunlara bakarak değiştiren kod dar koridor düzeltmesidir.
+const COLLISION_READS: &[&str] = &[
+    "method_5654",
+    "method_8587",
+    "method_18026",
+    "method_20812",
+    "method_8600",
+    "method_39454",
+    "doesNotCollide",
+    "isSpaceEmpty",
+    "getCollisions",
+    "getBlockCollisions",
+    "isFree",
+    "noCollision",
+];
+
+/// Doğrulama (etki): kancanın NEREYE takıldığına değil, işleyicinin NE YAPTIĞINA bakılır.
+///  - Nişangâh hesabı: değer gerçekten oyunun menzilinden büyütülüyor mu (`verify::reach_effect`).
+///  - Carpet kuralı: iptal yalnızca sunucunun belirlediği bir kural açıkken mi (`@Rule` alanı).
+///  - Elytra kalkışı: işleyici kalkışı yalnızca engelliyor / geciktiriyor mu; çağrı yalnızca modun kendi
+///    elytra türü için mi.
+fn apply_effect_checks(evp: &mut [EvP], classes: &[(String, Bytes)]) {
+    let member = |k: &str| -> HashSet<&'static str> {
+        MC_MEMBERS
+            .iter()
+            .filter(|m| m.key == k)
+            .flat_map(|m| m.inter.iter().chain(m.names.iter()).copied())
+            .collect()
+    };
+    let cross = member("M_UPDATE_CROSSHAIR");
+    let attr = member("M_ATTRIBUTE_VALUE");
+    let mut fly = member("M_START_FALL_FLYING");
+    let fly_call = fly.clone();
+    fly.extend(member("M_CAN_GLIDE"));
+    let carpet = evp
+        .iter()
+        .any(|e| e.name.starts_with("carpet/") || e.refs.iter().any(|r| r.starts_with("carpet/")));
+    let rules: HashSet<(String, String)> = if carpet {
+        evp.iter()
+            .flat_map(|e| e.rule_fields.iter().map(|f| (e.name.clone(), f.clone())))
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let mut by: Option<HashMap<&str, &Bytes>> = None;
+    for e in evp.iter_mut() {
+        let hooked = |n: &HashSet<&str>| e.hooks.iter().any(|h| n.contains(h.name.as_str()));
+        let calls_fly = e.calls.iter().any(|c| fly_call.contains(c.name.as_str()));
+        let gated = !rules.is_empty() && e.hooks.iter().any(|h| h.ann.starts_with("@Inject(cancellable)"));
+        if !(hooked(&cross) || hooked(&fly) || calls_fly || gated) {
+            continue;
+        }
+        let by = by.get_or_insert_with(|| {
+            classes
+                .iter()
+                .filter_map(|(n, b)| n.strip_suffix(".class").map(|k| (k, b)))
+                .collect()
+        });
+        let Some(data) = by.get(e.name.as_str()) else { continue };
+        let mut handlers: Vec<(String, String)> = Vec::new();
+        for h in &e.hooks {
+            if !h.mdesc.is_empty() && !handlers.iter().any(|x| x.0 == h.mmethod && x.1 == h.mdesc) {
+                handlers.push((h.mmethod.clone(), h.mdesc.clone()));
+            }
+        }
+        let cls = short_cls(&e.name);
+        let mut reach: Vec<(String, String)> = Vec::new();
+        let mut notes: StrList = Vec::new();
+        let mut drop_h: HashSet<(String, String)> = HashSet::new();
+        let mut observe: HashSet<(String, String)> = HashSet::new();
+        for (mn, md) in &handlers {
+            let of = |h: &&Hook| h.mmethod == *mn && h.mdesc == *md;
+            let base = |h: &Hook| first_seg(h.ann.trim_start_matches('@'), " ").to_string();
+            let changes_value = e.hooks.iter().filter(of).any(|h| {
+                cross.contains(h.name.as_str())
+                    && !h.ann.ends_with(" @At")
+                    && (in_list(&base(h), MODIFY_ANN) || in_list(&base(h), CALL_SITE_ANN))
+            });
+            if changes_value {
+                use crate::verify::ReachEffect as R;
+                let look = |o: &str| by.get(o).map(|b| b.as_slice());
+                let eff = crate::verify::reach_effect(data, mn, md, &|n| attr.contains(n), &look);
+                match eff {
+                    Some(R::Fixed(v)) => reach.push((
+                        mn.clone(),
+                        format!("menzil değeri sabit {v} yapılıyor (oyunun hayatta kalma menzili 4.5 blok): {cls}.{mn}"),
+                    )),
+                    Some(R::Scaled) => reach.push((
+                        mn.clone(),
+                        format!("menzil değeri ayardan / hesaplanarak değiştiriliyor: {cls}.{mn}"),
+                    )),
+                    Some(R::Target) => reach.push((
+                        mn.clone(),
+                        format!("nişangâhın gösterdiği hedef başka bir hedefle değiştiriliyor: {cls}.{mn}"),
+                    )),
+                    Some(R::None) => notes.push(format!(
+                        "{cls}.{mn}: nişangâh hesabına dokunuyor ama menzili uzatmıyor (sayısal menzil döndürmüyor ya                          da özgün değeri / sunucunun gönderdiği özniteliği kullanıyor) — bulgu sayılmadı"
+                    )),
+                    None => reach.push((
+                        mn.clone(),
+                        format!("nişangâh hesabındaki değer değiştiriliyor (işleyici çözümlenemedi): {cls}.{mn}"),
+                    )),
+                }
+            }
+            if gated
+                && e.hooks
+                    .iter()
+                    .filter(of)
+                    .any(|h| h.ann.starts_with("@Inject(cancellable)"))
+            {
+                let ok = |o: &str, n: &str| rules.contains(&(o.to_string(), n.to_string()));
+                if let Some(fs) = crate::verify::cancel_static_gates(data, mn, md, &ok) {
+                    drop_h.insert((mn.clone(), md.clone()));
+                    notes.push(format!(
+                        "{cls}.{mn}: davranış yalnızca '{}' Carpet kuralı açıkken değişiyor; bu kuralı oyuncu değil                          sunucu belirler — bulgu sayılmadı",
+                        fs.iter().map(|f| f.1.as_str()).collect::<Vec<_>>().join("', '")
+                    ));
+                }
+            }
+            if e.hooks.iter().filter(of).any(|h| fly.contains(h.name.as_str()))
+                && crate::verify::only_returns_false(data, mn, md)
+            {
+                // İşleyicinin kendisi ya da çağırdığı kendi metotları çarpışma okuyor / kalkışı başlatıyor mu
+                let reads = |b: &MethodBody| {
+                    b.invokes
+                        .iter()
+                        .any(|c| COLLISION_READS.contains(&c.name.as_str()) || fly_call.contains(c.name.as_str()))
+                };
+                let body = e.bodies.iter().find(|b| b.name == *mn && b.desc == *md);
+                let acts = body.is_none_or(|b| {
+                    reads(b)
+                        || b.invokes.iter().any(|c| {
+                            c.owner == e.name
+                                && e.bodies
+                                    .iter()
+                                    .any(|x| x.name == c.name && x.desc == c.desc && reads(x))
+                        })
+                });
+                if !acts {
+                    observe.insert((mn.clone(), md.clone()));
+                    notes.push(format!(
+                        "{cls}.{mn}: elytra kalkışını yalnızca engelliyor / geciktiriyor; kalkışı başlatmıyor ve                          çarpışmaya bakarak düzeltmiyor — bulgu sayılmadı"
+                    ));
+                }
+            }
+        }
+        // Modun kendi elytra türü için kalkış
+        let mut guarded = 0usize;
+        let mut callers = 0usize;
+        if calls_fly {
+            for b in &e.bodies {
+                if !b.invokes.iter().any(|c| fly_call.contains(c.name.as_str())) {
+                    continue;
+                }
+                callers += 1;
+                if let Some(t) = crate::verify::own_type_guard(data, &b.name, &b.desc, &|n| fly_call.contains(n)) {
+                    guarded += 1;
+                    notes.push(format!(
+                        "{cls}.{}: elytra kalkışı yalnızca modun kendi eşya türü ({}) için başlatılıyor — bulgu sayılmadı",
+                        b.name,
+                        short_cls(&t)
+                    ));
+                }
+            }
+        }
+        let own_only = callers > 0 && guarded == callers;
+        if reach.is_empty() && notes.is_empty() {
+            continue;
+        }
+        let Some(m) = Arc::get_mut(e) else { continue };
+        m.reach = reach;
+        m.vnotes.extend(notes);
+        m.hooks
+            .retain(|h| !drop_h.contains(&(h.mmethod.clone(), h.mdesc.clone())));
+        for h in m.hooks.iter_mut() {
+            if observe.contains(&(h.mmethod.clone(), h.mdesc.clone())) {
+                h.observe = true;
+            }
+        }
+        if own_only {
+            m.calls.retain(|c| !fly_call.contains(c.name.as_str()));
+            m.bodies = m
+                .bodies
+                .iter()
+                .map(|b| {
+                    if b.invokes.iter().any(|c| fly_call.contains(c.name.as_str())) {
+                        let mut nb = (**b).clone();
+                        nb.invokes.retain(|c| !fly_call.contains(c.name.as_str()));
+                        Arc::new(nb)
+                    } else {
+                        b.clone()
+                    }
+                })
+                .collect();
         }
     }
 }
@@ -1353,6 +1586,11 @@ fn build_class_ev(entry: &str, data: &[u8], refmap: &Refmap) -> Result<EvP, Clas
     for t in &ev.targets {
         ev.refs.insert(t.clone());
     }
+    for fa in &ci.field_annotations {
+        if fa.a.r#type.ends_with("/Rule;") && !ev.rule_fields.contains(&fa.mname) {
+            ev.rule_fields.push(fa.mname.clone());
+        }
+    }
 
     let mut ci_flow: Option<Option<crate::verify::Flow>> = None;
     for ma in &ci.method_annotations {
@@ -1428,6 +1666,7 @@ fn build_class_ev(entry: &str, data: &[u8], refmap: &Refmap) -> Result<EvP, Clas
                     decl: ev.name.clone(),
                     mdesc: ma.mdesc.clone(),
                     observe: false,
+                    place_only: false,
                 });
                 if short_t == "Accessor" && ma.mdesc.ends_with(")V") && !ma.mdesc.starts_with("()") {
                     ev.writes.push(WriteRec {
@@ -1451,6 +1690,7 @@ fn build_class_ev(entry: &str, data: &[u8], refmap: &Refmap) -> Result<EvP, Clas
                 decl: String::new(),
                 mdesc: ma.mdesc.clone(),
                 observe: false,
+                place_only: false,
             });
             continue;
         }
@@ -1546,6 +1786,20 @@ fn build_class_ev(entry: &str, data: &[u8], refmap: &Refmap) -> Result<EvP, Clas
                 observe_hook = true;
             }
         }
+        // Çağrı noktasını değiştiren ek açıklama yalnızca ses / parçacık çağrılarına mı dokunuyor.
+        let effect_only = in_list(&short_t, CALL_SITE_ANN) && {
+            let mut ts: StrList = Vec::new();
+            match ma.a.get("at") {
+                Some(a) if a.k == AvKind::List => {
+                    for x in &a.list {
+                        ts.extend(mapped(&flat(x.get("target")), rm, &mut ev.tokens));
+                    }
+                }
+                Some(a) if a.k == AvKind::Ann => ts.extend(mapped(&flat(a.get("target")), rm, &mut ev.tokens)),
+                _ => {}
+            }
+            !ts.is_empty() && ts.iter().all(|t| EFFECT_TYPES.iter().any(|e| t.contains(e)))
+        };
         for v in mapped(&flat(ma.a.get("method")), rm, &mut ev.tokens) {
             let mut o = None;
             let mut n = String::new();
@@ -1558,6 +1812,7 @@ fn build_class_ev(entry: &str, data: &[u8], refmap: &Refmap) -> Result<EvP, Clas
                     decl: String::new(),
                     mdesc: ma.mdesc.clone(),
                     observe: observe_hook,
+                    place_only: effect_only,
                 });
             }
         }
@@ -1586,6 +1841,7 @@ fn build_class_ev(entry: &str, data: &[u8], refmap: &Refmap) -> Result<EvP, Clas
                             decl: String::new(),
                             mdesc: ma.mdesc.clone(),
                             observe: false,
+                            place_only: in_list(&short_t, &["ModifyVariable", "ModifyConstant", "ModifyReturnValue"]),
                         });
                     }
                 }
@@ -1603,6 +1859,7 @@ fn build_class_ev(entry: &str, data: &[u8], refmap: &Refmap) -> Result<EvP, Clas
                     decl: String::new(),
                     mdesc: ma.mdesc.clone(),
                     observe: observe_hook,
+                    place_only: false,
                 });
             }
         }
@@ -1812,7 +2069,7 @@ fn member_hit(ev: &ClassEv, concept: &str, kinds: &[&str], ctx: &Ctx) -> Option<
         let mut mods: Vec<Hook> = Vec::new();
         for x in &ev.hooks {
             let parts = split_ws(&x.ann);
-            if !parts.is_empty() && in_list(&parts[0], MODIFYING) {
+            if !x.place_only && !parts.is_empty() && in_list(&parts[0], MODIFYING) {
                 mods.push(x.clone());
             }
         }
@@ -2037,6 +2294,27 @@ fn special_hit(ev: &ClassEv, concept: &str, ctx: Option<&Ctx>) -> Option<Hit> {
         }
         return None;
     }
+    if concept == "X_REACH_VALUE" {
+        return ev.reach.first().and_then(|r| hit("ref", r.1.clone()));
+    }
+    if concept == "X_NEW_POS_PKT" {
+        // Yalnızca bakış yönü taşıyan paket sahte konum göstermez.
+        let mp = nm().cls("C_MOVE_PKT");
+        for c in &ev.calls {
+            if c.name == "<init>"
+                && mp.contains(c.owner.as_str())
+                && !["class_2831", "$LookAndOnGround", "$Rot"]
+                    .iter()
+                    .any(|x| c.owner.ends_with(x))
+            {
+                return hit(
+                    "call",
+                    format!("kodla hareket paketi üretme: new {}(...)", short_cls(&c.owner)),
+                );
+            }
+        }
+        return None;
+    }
     if concept == "X_NEW_MOVE_PKT" {
         let mp = nm().cls("C_MOVE_PKT");
         for c in &ev.calls {
@@ -2246,6 +2524,47 @@ impl<'a> MethodIndex<'a> {
     fn body(&self, cb: CB) -> &'a MethodBody {
         let evs: &'a [&'a ClassEv] = self.evs;
         &evs[cb.0].bodies[cb.1]
+    }
+
+    /// Zincirdeki bir gövdenin doğrudan çağırdığı (jar içindeki) gövdeler.
+    fn callees(&self, cb: CB) -> Vec<CB> {
+        let b = self.body(cb);
+        let mut out: Vec<CB> = Vec::new();
+        let ind = b.indy.iter().filter(|i| i.has_impl).map(|i| &i.r#impl);
+        for t in b.invokes.iter().chain(ind) {
+            if let Some(h) = self.methods.get(&mkey(&t.owner, &t.name, &t.desc)) {
+                out.push(*h);
+            }
+        }
+        out
+    }
+
+    /// `a` koşulunu ve `b` koşulunu sağlayan gövdeler aynı çağrı yolunda mı (biri ötekini, en çok üç adımda,
+    /// çağırıyor ya da aynı gövde). Zincirin iki ayrı kolunda duran kanıtlar birbirine bağlı sayılmaz.
+    fn same_path(&mut self, root: CB, a: &dyn Fn(&MethodBody) -> bool, b: &dyn Fn(&MethodBody) -> bool) -> bool {
+        let chain = self.chain(root.0, root.1);
+        let inside: HashSet<CB> = chain.iter().copied().collect();
+        let reach = |from: CB, want: &dyn Fn(&MethodBody) -> bool| -> bool {
+            let mut seen: HashSet<CB> = HashSet::new();
+            let mut cur = vec![from];
+            for _ in 0..4 {
+                let mut nxt = Vec::new();
+                for c in cur {
+                    if !seen.insert(c) {
+                        continue;
+                    }
+                    if want(self.body(c)) {
+                        return true;
+                    }
+                    nxt.extend(self.callees(c).into_iter().filter(|x| inside.contains(x)));
+                }
+                cur = nxt;
+            }
+            false
+        };
+        chain
+            .iter()
+            .any(|&c| (a(self.body(c)) && reach(c, b)) || (b(self.body(c)) && reach(c, a)))
     }
 
     fn chain(&mut self, cls: usize, bi: usize) -> Vec<CB> {
@@ -2819,6 +3138,33 @@ fn has_mc_mapping_name(s: &str) -> bool {
         }
     }
     false
+}
+/// Yalnızca Minecraft'ı (oyunun kendisini, istemcilerini, mod yükleyicilerini) anan sözcükler. "lwjgl", "glfw" ve
+/// "javaw" burada YOKTUR: başka Java oyunları (ör. Project Zomboid) ve programlar da bunları kullanır, bu yüzden
+/// Minecraft'ın hedeflendiğini göstermez.
+const MC_ONLY_WORDS: &[&str] = &[
+    "minecraft",
+    "lunarclient",
+    "lunar client",
+    "badlion",
+    "labymod",
+    "fabricmc",
+    "optifine",
+    "tlauncher",
+    "neoforged",
+];
+/// Gömülü kütüphanelerin kendi iç sınıfları (Attach / Instrumentation yardımcıları). Kütüphanenin içindeki kod
+/// tek başına kanıt değildir; kanıt, programın kendi kodunun onu ÇAĞIRMASIDIR.
+const ATTACH_LIB: &[&str] = &[
+    "net/bytebuddy/agent/ByteBuddyAgent",
+    "net/bytebuddy/agent/VirtualMachine",
+    "net/bytebuddy/agent/Attacher",
+    "net/bytebuddy/agent/Installer",
+    "javassist/util/HotSwapAgent",
+    "javassist/util/HotSwapper",
+];
+fn in_attach_lib(n: &str) -> bool {
+    ATTACH_LIB.contains(&first_seg(n, "$"))
 }
 const GAME_TARGET_WORDS: &[&str] = &[
     "minecraft",
@@ -3409,9 +3755,36 @@ fn memory_loader(res: &mut ScanResult, evs: &[&ClassEv], is_mod: bool, obf_hint:
             }
         }
     }
-    if loaders.is_empty() || archives.is_empty() {
+    // Bağ şartı: bellekte açılan arşiv ile sınıf tanımlayan yükleyici aynı işin parçası olmalı (aynı sınıf, biri
+    // ötekini kullanıyor ya da aynı metot ikisini de çağırıyor). İçine birçok kütüphane gömülü büyük bir modda bir
+    // kütüphanenin sınıf yükleyicisi ile başka bir yerdeki ZIP okuma kodu birbiriyle ilgisizdir.
+    let by: HashMap<&str, &&ClassEv> = evs.iter().map(|e| (e.name.as_str(), e)).collect();
+    let refs = |a: &str, b: &str| by.get(a).is_some_and(|e| e.refs.contains(b));
+    let linked = |a: &str, l: &str| -> bool {
+        first_seg(a, "$") == first_seg(l, "$")
+            || refs(a, l)
+            || refs(l, a)
+            || evs.iter().any(|e| {
+                e.bodies.iter().any(|b| {
+                    let hit = |c: &str| b.news.contains(c) || b.invokes.iter().any(|m| m.owner == c);
+                    hit(a) && hit(l)
+                })
+            })
+    };
+    let pair = archives.iter().find_map(|a| {
+        loaders
+            .iter()
+            .find(|l| linked(&a.0, &l.0))
+            .map(|l| (a.clone(), l.clone()))
+    });
+    let Some((pa, pl)) = pair else {
         return;
-    }
+    };
+    // Kanıt satırlarında bağlı çift önce gösterilir.
+    archives.retain(|x| *x != pa);
+    archives.insert(0, pa);
+    loaders.retain(|x| *x != pl);
+    loaders.insert(0, pl);
     let junk = junk_ratio(evs);
     if !(!tokens.is_empty() || obf_hint || junk >= 0.25) {
         return;
@@ -3845,12 +4218,13 @@ fn reachable_classes(evs: &[&ClassEv], files: &Files, is_mod: bool, opaque: bool
         let simple = e.name.rsplit('/').next().unwrap_or(&e.name);
         let entry = e.is_mixin
             || e.refs.iter().any(|r| LOADER_ENTRY_TYPES.contains(&r.as_str()))
-            || text.contains(&dotted)
-            || text.contains(e.name.as_str())
             || strings.contains(dotted.as_str())
             || strings.contains(e.name.as_str())
             || (simple.len() >= 4 && strings.contains(simple))
-            || prefixes.iter().any(|p| dotted.starts_with(p) || e.name.starts_with(p));
+            || prefixes.iter().any(|p| dotted.starts_with(p) || e.name.starts_with(p))
+            // En pahalı bakış en sonda: her sınıf için bütün metin dosyaları aranır.
+            || bcontains(text.as_bytes(), dotted.as_bytes())
+            || bcontains(text.as_bytes(), e.name.as_bytes());
         if entry && seen.insert(e.name.clone()) {
             work.push(e.name.as_str());
         }
@@ -3889,6 +4263,7 @@ fn loader_checks(
     agent: &AgentMatch,
     raw_mc: bool,
     mentions_game: bool,
+    mentions_mc: bool,
     obf_ratio: f64,
     hidden_classes: &[String],
     nested_pe: &[(String, Bytes)],
@@ -3945,6 +4320,7 @@ fn loader_checks(
     let mut dead_attach: Vec<String> = Vec::new();
     for e in evs {
         let live = reach.is_none_or(|r| r.contains(&e.name));
+        let lib_attach = in_attach_lib(&e.name);
         if !live {
             let has = e.calls.iter().any(|c| {
                 (c.owner.starts_with("com/sun/tools/attach/") || c.owner.starts_with("net/bytebuddy/agent/"))
@@ -3978,9 +4354,18 @@ fn loader_checks(
             {
                 rows_jna.push((e.name.clone(), format!("{}.{}", last_seg(o, "/"), n)));
             }
+            // Kütüphanenin kendi içindeki çağrılar sayılmaz (`in_attach_lib`); program kodundan kütüphaneye yapılan
+            // her çağrı sayılır (kurulu agent'ı okuyan `getInstrumentation` dışında).
+            if lib_attach && (o == "java/lang/instrument/Instrumentation" || o.starts_with("com/sun/tools/attach/")) {
+                continue;
+            }
             if (o.starts_with("com/sun/tools/attach/")
                 && (n == "attach" || n == "loadAgent" || n == "loadAgentPath" || n == "loadAgentLibrary"))
-                || (o.starts_with("net/bytebuddy/agent/") && (n == "install" || n == "attach"))
+                || (in_attach_lib(o)
+                    && !lib_attach
+                    && n != "getInstrumentation"
+                    && n != "<init>"
+                    && !n.starts_with("is"))
             {
                 rows_attach.push((e.name.clone(), format!("{}.{}", last_seg(o, "/"), n)));
             } else if o == "java/lang/instrument/Instrumentation" && in_list(n, INSTR_NAMES) {
@@ -4015,6 +4400,7 @@ fn loader_checks(
         }
         let sl: HashSet<&str> = e.strings.iter().map(|s| s.as_str()).collect();
         if live
+            && !lib_attach
             && sl.contains("com.sun.tools.attach.VirtualMachine")
             && (sl.contains("loadAgent") || sl.contains("attach"))
         {
@@ -4032,10 +4418,17 @@ fn loader_checks(
             dead_attach.join(", ")
         ));
     }
-    let has_attach = rows_attach
-        .iter()
-        .any(|r| r.1.contains("loadAgent") || r.1.contains("install") || r.1.contains("yansıma"));
-    let game = raw_mc || mentions_game;
+    let has_attach = rows_attach.iter().any(|r| {
+        r.1.contains("loadAgent")
+            || r.1.contains("install")
+            || r.1.contains("yansıma")
+            || in_list(
+                first_seg(&r.1, "."),
+                &["ByteBuddyAgent", "Attacher", "HotSwapAgent", "HotSwapper"],
+            )
+    });
+    // Hedef kanıtı: Minecraft'ın sınıfları / adı. Genel sözcükler (lwjgl, glfw, javaw) hedef göstermez.
+    let game = raw_mc || mentions_mc;
     let mut indy_obf = 0i32;
     for e in evs {
         indy_obf += e.indy_custom;
@@ -4081,14 +4474,19 @@ fn loader_checks(
     // yüklenmiş. Başka Java süreçleri aranmıyorsa (VirtualMachine.list yok), Attach / Instrumentation
     // sınıfları internetten veri almıyor / şifre çözmüyorsa ve mod kod gizlemiyorsa (karartma, bellekte
     // sınıf tanımlama, şifreli içerik, gizli sınıf yok) yükleyici bulgusu verilmez.
-    let self_attach = is_mod && has_attach && !legit && {
+    let self_attach = has_attach && !legit && (is_mod || rows_instr.is_empty()) && {
         let attach_cls: HashSet<&str> = rows_attach.iter().map(|r| r.0.as_str()).collect();
         let loader_cls: HashSet<&str> = attach_cls
             .iter()
             .copied()
             .chain(rows_instr.iter().map(|r| r.0.as_str()))
             .collect();
-        let net_cls: HashSet<&str> = rows_net.iter().chain(rows_cip.iter()).map(|r| r.0.as_str()).collect();
+        let net_cls: HashSet<&str> = rows_net
+            .iter()
+            .chain(rows_cip.iter())
+            .chain(rows_def.iter())
+            .map(|r| r.0.as_str())
+            .collect();
         let by: HashMap<&str, &&ClassEv> = evs.iter().map(|e| (e.name.as_str(), e)).collect();
         let own_pid = |e: &ClassEv| {
             e.calls.iter().any(|c| {
@@ -4096,9 +4494,11 @@ fn loader_checks(
                     || (c.owner == "java/lang/ProcessHandle" && (c.name == "current" || c.name == "pid"))
             })
         };
-        let all_self = rows_attach
-            .iter()
-            .all(|r| r.1.starts_with("ByteBuddyAgent.") || by.get(r.0.as_str()).is_some_and(|e| own_pid(e)));
+        let all_self = rows_attach.iter().all(|r| {
+            r.1 == "ByteBuddyAgent.install"
+                || r.1.starts_with("HotSwapAgent.")
+                || by.get(r.0.as_str()).is_some_and(|e| own_pid(e))
+        });
         let lists_vms = evs.iter().any(|e| {
             e.calls
                 .iter()
@@ -4109,23 +4509,21 @@ fn loader_checks(
                         .iter()
                         .any(|s| s == "list" || s == "displayName" || s == "listVirtualMachines"))
         });
-        all_self
-            && !lists_vms
-            && !obf
-            && rows_cip.is_empty()
-            && rows_def.is_empty()
-            && hidden_classes.is_empty()
-            && loader_cls.is_disjoint(&net_cls)
+        all_self && !lists_vms && !obf && hidden_classes.is_empty() && loader_cls.is_disjoint(&net_cls)
     };
     if self_attach {
         let mut cls: Vec<String> = rows_attach.iter().map(|r| short_cls(&r.0)).collect();
         cls.dedup();
         res.notes.push(format!(
-            "Doğrulama: {} Attach API ile yalnızca oyunun KENDİ sürecine bağlanıyor (kendi süreç kimliği; başka Java \
-             süreci aranmıyor). Bu dosya oyunun mod yükleyicisiyle yüklenen, mod listesinde görünen bir mod: \
-             dışarıdan enjeksiyon değil. Bağlanan / sınıf değiştiren kodda indirme, şifre çözme, bellekte sınıf \
+            "Doğrulama: {} Attach API ile yalnızca KENDİ sürecine bağlanıyor (kendi süreç kimliği; başka Java \
+             süreci aranmıyor). {} Bağlanan / sınıf değiştiren kodda indirme, şifre çözme, bellekte sınıf \
              tanımlama ya da kod gizleme yok — yükleyici bulgusu verilmedi",
-            cls.join(", ")
+            cls.join(", "),
+            if is_mod {
+                "Bu dosya oyunun mod yükleyicisiyle yüklenen, mod listesinde görünen bir mod: dışarıdan enjeksiyon değil."
+            } else {
+                "Hiçbir sınıfı değiştirmiyor, yalnızca yüklü sınıfları okuyor."
+            }
         ));
     }
     if has_attach
@@ -4148,6 +4546,22 @@ fn loader_checks(
                 whys
             ),
             cat_rows(cat_rows(cat_rows(rows(&rows_attach), rows(&i2)), rows(&n1)), rows(&c1)),
+        );
+        return;
+    }
+    if has_attach && !legit && !self_attach && mentions_game {
+        // Hedef kanıtı yok. İndirme / şifre çözme / bellekte tanımlama / karartma da varsa birden çok bağımsız
+        // işaret vardır (elle bakılmalı); yoksa tek zayıf işarettir.
+        let more =
+            obf || !rows_net.is_empty() || !rows_cip.is_empty() || !rows_def.is_empty() || !hidden_classes.is_empty();
+        addf(
+            res,
+            if more { "injector" } else { "attach_tool" },
+            "Başka bir Java sürecine kod yükleyen program (hedefin Minecraft olduğu kanıtlanamadı)",
+            "SUPHELI",
+            "Program Attach API ile çalışan bir Java sürecine agent yüklüyor. Kodunda Minecraft'a özgü bir ad yok; \
+             yalnızca başka Java programlarının da kullandığı genel sözcükler (lwjgl, glfw, javaw ...) var.",
+            rows(&rows_attach),
         );
         return;
     }
@@ -4249,10 +4663,58 @@ fn loader_checks(
         ));
         return;
     }
+    // Agent, SpongePowered Mixin kütüphanesinin kendi agent'ı (mixin'leri geliştirme sırasında yeniden yükler):
+    // sınıf değiştirme kodu kütüphaneye ait. Jar kütüphanenin çekirdeğini taşımalı ve agent sınıfları yalnızca
+    // Java / Mixin / ASM / log kütüphanelerine başvurmalı; mixin'lerin kendisi ayrıca imzalarla incelenir.
+    let mixin_agent = agent_name == "org/spongepowered/tools/agent/MixinAgent"
+        && evs
+            .iter()
+            .filter(|e| {
+                in_list(
+                    &e.name,
+                    &[
+                        "org/spongepowered/asm/launch/MixinBootstrap",
+                        "org/spongepowered/asm/mixin/Mixins",
+                        "org/spongepowered/asm/service/MixinService",
+                    ],
+                )
+            })
+            .count()
+            >= 2
+        && rows_instr
+            .iter()
+            .all(|r| r.0.starts_with("org/spongepowered/tools/agent/"))
+        && evs
+            .iter()
+            .filter(|e| e.name.starts_with("org/spongepowered/tools/agent/"))
+            .all(|e| {
+                e.refs.iter().all(|r| {
+                    [
+                        "java/",
+                        "javax/",
+                        "org/spongepowered/",
+                        "org/objectweb/",
+                        "org/apache/logging/",
+                        "sun/",
+                        "[",
+                    ]
+                    .iter()
+                    .any(|p| r.starts_with(p))
+                        || !r.contains('/')
+                })
+            });
+    if mixin_agent && !obf {
+        res.notes.push(
+            "Doğrulama: Java agent, SpongePowered Mixin kütüphanesinin kendi agent'ı; sınıf değiştiren kod \
+             kütüphaneye ait — gizli yükleyici bulgusu verilmedi"
+                .to_string(),
+        );
+        return;
+    }
     if agent.ok
         && !rows_instr.is_empty()
         && !legit
-        && (raw_mc || mentions_game || (obf && (!rows_net.is_empty() || !rows_cip.is_empty())))
+        && (raw_mc || mentions_mc || (obf && (!rows_net.is_empty() || !rows_cip.is_empty())))
     {
         addf(
             res,
@@ -4902,6 +5364,48 @@ fn run_signatures<'a>(
 
     // Birimin komşuları imzaya bağlı değildir; birim başına bir kez hesaplanır.
     let mut expanded: Vec<Option<(StrList, Vec<&'a ClassEv>)>> = vec![None; units.len()];
+    let click: HashSet<&str> = ["M_DO_ATTACK", "M_DO_ITEM_USE", "M_ATTACK_ENTITY"]
+        .iter()
+        .filter_map(|k| nms.mem(k))
+        .flat_map(|m| m.inter.iter().chain(m.names.iter()).copied())
+        .collect();
+    let cooldown: HashSet<&str> = ["F_ATTACK_COOLDOWN"]
+        .iter()
+        .filter_map(|k| nms.mem(k))
+        .flat_map(|m| m.inter.iter().chain(m.names.iter()).copied())
+        .collect();
+    // @Invoker / @Accessor ile yapılan tıklama ve bekleme erişimleri de sayılır.
+    let mut click_acc: HashSet<(String, String)> = HashSet::new();
+    let mut cool_acc: HashSet<(String, String)> = HashSet::new();
+    for e in evs {
+        for a in &e.accesses {
+            if click.contains(a.name.as_str()) {
+                click_acc.insert((e.name.clone(), a.mmethod.clone()));
+            }
+            if cooldown.contains(a.name.as_str()) {
+                cool_acc.insert((e.name.clone(), a.mmethod.clone()));
+            }
+        }
+    }
+    let is_click = |b: &MethodBody| {
+        b.invokes
+            .iter()
+            .any(|m| click.contains(m.name.as_str()) || click_acc.contains(&(m.owner.clone(), m.name.clone())))
+    };
+    let is_timer = |b: &MethodBody| {
+        b.invokes.iter().any(|m| {
+            (m.owner == "java/lang/System" && (m.name == "currentTimeMillis" || m.name == "nanoTime"))
+                || matches!(
+                    m.owner.as_str(),
+                    "java/util/Random" | "java/util/concurrent/ThreadLocalRandom" | "java/security/SecureRandom"
+                )
+                || cool_acc.contains(&(m.owner.clone(), m.name.clone()))
+        }) || b
+            .gets
+            .iter()
+            .chain(b.puts.iter())
+            .any(|m| cooldown.contains(m.name.as_str()))
+    };
     let mut midx: Option<MethodIndex> = None;
     let mut chain_list: Vec<(usize, usize, EvP)> = Vec::new();
 
@@ -4973,6 +5477,13 @@ fn run_signatures<'a>(
                         g.extend(ug);
                     } else {
                         okm = false;
+                    }
+                }
+                if okm && sig.key == "autoclicker" {
+                    // Tıklama ile zamanlayıcı aynı çağrı yolunda olmalı: oyunun tamamını yürüten dev bir tik
+                    // metodunda bir yerde rastgele sayı, başka bir yerde tıklama olması otomatik tıklama değildir.
+                    if let Some(mi) = midx.as_mut() {
+                        okm = mi.same_path((t.0, t.1), &is_click, &is_timer);
                     }
                 }
                 if okm && accept(sig, &one, &g) {
@@ -5050,6 +5561,105 @@ fn run_signatures<'a>(
             res.findings.push(f.clone());
         }
     }
+}
+
+/// Freecam: oyuncunun yerinde kaldığı, kameranın ise sahte bir istemci oyuncusuna (`ClientPlayerEntity` türevi)
+/// taşındığı serbest kamera. Kanıt: jar, istemci oyuncusundan türeyen bir sınıf tanımlıyor, aynı birimde bu sınıftan
+/// nesne üretip `setCameraEntity` ile oyunun kamerasını ona veriyor ve bir tuş atamasıyla açılıyor.
+fn freecam(res: &mut ScanResult, evs: &[&ClassEv]) {
+    let nms = nm();
+    let player = |s: &str| {
+        ["C_CLIENT_PLAYER", "C_ABSTRACT_CLIENT_PLAYER"]
+            .iter()
+            .any(|k| nms.cls(k).contains(s))
+            || matches!(
+                s,
+                "net/minecraft/class_745"
+                    | "net/minecraft/client/network/OtherClientPlayerEntity"
+                    | "net/minecraft/client/player/RemotePlayer"
+            )
+    };
+    let cams: HashSet<&str> = evs
+        .iter()
+        .filter(|e| !e.is_mixin && player(&e.super_))
+        .map(|e| e.name.as_str())
+        .collect();
+    if cams.is_empty() {
+        return;
+    }
+    let keyed = evs
+        .iter()
+        .any(|e| e.refs.iter().any(|r| nms.cls("C_KEYBINDING").contains(r.as_str())));
+    if !keyed {
+        return;
+    }
+    let sets = |b: &MethodBody| {
+        b.invokes
+            .iter()
+            .any(|m| m.name == "method_1504" || m.name == "setCameraEntity")
+    };
+    let mut units: Vec<Unit> = Vec::new();
+    let mut by_outer: BTreeMap<&str, Vec<&ClassEv>> = BTreeMap::new();
+    for e in evs {
+        by_outer.entry(first_seg(&e.name, "$")).or_default().push(e);
+    }
+    for (outer, es) in &by_outer {
+        let makes = es.iter().find_map(|e| {
+            e.bodies.iter().find_map(|b| {
+                b.news
+                    .iter()
+                    .find(|n| cams.contains(n.as_str()))
+                    .map(|n| (*e, b, n.clone()))
+            })
+        });
+        let Some((me, mb, cam)) = makes else { continue };
+        let Some((se, sb)) = es
+            .iter()
+            .find_map(|e| e.bodies.iter().find(|b| sets(b)).map(|b| (*e, b)))
+        else {
+            continue;
+        };
+        units.push(Unit {
+            unit: dotted(outer),
+            groups: vec![vec![
+                rw(
+                    "ref",
+                    &cam,
+                    &format!("sahte istemci oyuncusu sınıfı: {} (kamera varlığı)", short_cls(&cam)),
+                ),
+                rw(
+                    "call",
+                    &me.name,
+                    &format!("{}.{}: kamera varlığını oluşturuyor", short_cls(&me.name), mb.name),
+                ),
+                rw(
+                    "call",
+                    &se.name,
+                    &format!(
+                        "{}.{}: oyunun kamerasını o varlığa veriyor (setCameraEntity)",
+                        short_cls(&se.name),
+                        sb.name
+                    ),
+                ),
+            ]],
+            ..Default::default()
+        });
+    }
+    if units.is_empty() {
+        return;
+    }
+    let n = units.len() as i32;
+    units.truncate(3);
+    res.findings.push(Finding {
+        key: "freecam".to_string(),
+        label: "Freecam (serbest kamera)".to_string(),
+        category: "YASAKLI_ISLEV".to_string(),
+        explain: "Oyuncu yerinde dururken kamerayı ondan ayırıp serbestçe dolaştırıyor (duvar arkası / uzak bölge \
+                  görülebilir). Hile istemcisi değildir ama bazı sunucular yasaklar."
+            .to_string(),
+        units,
+        unit_count: n,
+    });
 }
 
 pub fn weak_to_notes(res: &mut ScanResult) {
@@ -5230,6 +5840,226 @@ pub fn certainty_gate(res: &mut ScanResult, conceal: &[String]) {
         "Kesinlik kontrolü: {} bulgu KESİN HİLE'den ŞÜPHELİ'ye indirildi (tek başına kanıt değil, ikinci bir kanıt yok).",
         kesin.len()
     ));
+}
+
+/// Genel amaçlı otomatik tıklayıcı: vuruş kodu hedefe göre değil tuşa basar gibi çalışır (varlığın yanında blok da
+/// kırar). Bu, yalnızca rakibe nişan alınca vuran TriggerBot değildir; kurala bağlı "AutoClicker" bulgusu yeter.
+fn demote_general_clicker(res: &mut ScanResult, evs: &[&ClassEv]) {
+    if !res.findings.iter().any(|f| f.key == "autoclicker") {
+        return;
+    }
+    let Some(f) = res.findings.iter().find(|f| f.key == "triggerbot") else {
+        return;
+    };
+    let Some(ab) = nm().mem("M_ATTACK_BLOCK") else { return };
+    let cls: HashSet<String> = f
+        .units
+        .iter()
+        .filter_map(|u| u.unit.rsplit_once('.').map(|x| x.0.replace('.', "/")))
+        .collect();
+    let general = evs.iter().any(|e| {
+        cls.contains(&e.name)
+            && e.bodies.iter().any(|b| {
+                b.invokes.iter().any(|m| {
+                    ab.inter.contains(m.name.as_str())
+                        || (ab.names.contains(m.name.as_str()) && ab.owners.contains(m.owner.as_str()))
+                })
+            })
+    });
+    if general {
+        res.findings.retain(|f| f.key != "triggerbot");
+        res.notes.push(
+            "Doğrulama: otomatik vuruş kodu varlığın yanında blok da kırıyor — hedefe göre çalışan TriggerBot değil, \
+             genel amaçlı otomatik tıklayıcı (AutoClicker) olarak değerlendirildi"
+                .to_string(),
+        );
+    }
+}
+
+/// Uçma: kod yalnızca "uçuyor" durumunu değiştiriyor, sunucunun verdiği uçma İZNİNİ (allowFlying) okuyor ve bu izni
+/// hiç yazmıyorsa, iznin olduğu yerde (yaratıcı mod) uçmayı açıp kapatan bir denetim kodudur.
+fn permitted_flight(res: &mut ScanResult, evs: &[&ClassEv]) {
+    const ALLOW: &[&str] = &["field_7478", "allowFlying", "mayfly"];
+    const FLYING: &[&str] = &["field_7479", "flying"];
+    if !res.findings.iter().any(|f| f.key == "fly") {
+        return;
+    }
+    // İzin hiçbir yerde yazılmamalı ve uçma durumunu yazan HER sınıf izni kendisi okumalı: iznin dosyanın
+    // başka bir yerinde (ör. başka bir modülde) okunması uçma kodunu aklamaz.
+    let puts = |e: &ClassEv, l: &[&str]| {
+        e.bodies
+            .iter()
+            .any(|b| b.puts.iter().any(|m| l.contains(&m.name.as_str())))
+            || e.writes.iter().any(|w| l.contains(&w.name.as_str()))
+    };
+    let gets = |e: &ClassEv| {
+        e.bodies
+            .iter()
+            .any(|b| b.gets.iter().any(|m| ALLOW.contains(&m.name.as_str())))
+    };
+    let mut yazan = evs.iter().filter(|e| puts(e, FLYING)).peekable();
+    let izinli = yazan.peek().is_some() && yazan.all(|e| gets(e));
+    if izinli && !evs.iter().any(|e| puts(e, ALLOW)) {
+        res.findings.retain(|f| f.key != "fly");
+        res.notes.push(
+            "Doğrulama: kod oyuncunun uçma durumunu değiştiriyor ama sunucunun verdiği uçma iznini (allowFlying) okuyor \
+             ve bu izni hiç yazmıyor — izinsiz uçma (Fly) değil, bulgu sayılmadı"
+                .to_string(),
+        );
+    }
+}
+
+/// Oyuncuya yazma imzaları (adım yüksekliği, uçma): yazılan nesnenin oyuncunun KENDİSİ olduğu sınıf okunarak
+/// doğrulanamadıysa (ör. genel bir varlık / biçim değiştirme kodu) bulgu yalnızca zayıf işarettir.
+fn demote_unconfirmed_player(res: &mut ScanResult) {
+    for f in res.findings.iter_mut() {
+        if f.key != "step" || f.category != "YASAKLI_ISLEV" {
+            continue;
+        }
+        let rows = || f.units.iter().flat_map(|u| u.groups.iter()).flatten();
+        let direct = rows().any(|r| r.kind == "write" && r.detail.contains("putfield"));
+        let sure = rows().any(|r| r.detail.starts_with("doğrulama:"));
+        if direct && !sure {
+            f.category = "SUPHELI".to_string();
+            f.explain.push_str(
+                "  >> Doğrulama: adım yüksekliği yazılan varlığın oyuncunun kendisi olduğu gösterilemedi (genel varlık \
+                 kodu olabilir).",
+            );
+        }
+    }
+}
+
+/// Sunucudaki oyuncu / dünya / oyuncu yöneticisi (Yarn ara adı, Yarn, Mojang).
+const SERVER_WORLD: &[&str] = &[
+    "net/minecraft/class_3222",
+    "net/minecraft/server/network/ServerPlayerEntity",
+    "net/minecraft/server/level/ServerPlayer",
+    "net/minecraft/class_3218",
+    "net/minecraft/server/world/ServerWorld",
+    "net/minecraft/server/level/ServerLevel",
+    "net/minecraft/class_3225",
+    "net/minecraft/server/network/ServerPlayerInteractionManager",
+    "net/minecraft/server/level/ServerPlayerGameMode",
+];
+
+/// Masum açıklaması olmayan davranışlar: tek bir kod zincirinde (varlık seçme + koşul + KODLA vuruş) bir arada
+/// bulunmaları otomatik saldırıdır; bunu yapan başka bir özellik yoktur. Tek başına KESİN sayılır.
+const STRONG_BEHAVIORS: &[&str] = &["killaura", "triggerbot", "autocrystal"];
+
+/// Tek zayıf işarete düşürülen bulgunun açıklamasındaki işaret (`plain` ve `seviye` de buna bakar).
+pub const WEAK_NOTE: &str = "Tek zayıf işaret";
+
+/// Bir ŞÜPHELİ bulgunun kaç bağımsız işaret sayıldığı ve ailesi (aynı ailenin iki imzası tek işarettir).
+fn weak_family(f: &Finding) -> Option<(String, u32)> {
+    if f.category != "SUPHELI" {
+        return None;
+    }
+    if let Some(b) = behavior_family(&f.key) {
+        return Some((b.to_string(), 1));
+    }
+    Some(match f.key.as_str() {
+        "crosshair_value_mod" => ("reach".to_string(), 1),
+        // Kendi içinde birden çok bağımsız kanıt taşıyan bulgular: agent + Minecraft sınıfı değiştirme; en az üç hile
+        // işlevini anlatan ayar yazısı + menü; yerel kod çözümlemesinin kendi eşiği; hile istemcisi menü yapısı.
+        "java_agent"
+        | "function_settings"
+        | "client_layout"
+        | "native_behavior"
+        | "injector"
+        | "keyword_game_client" => (f.key.clone(), 2),
+        k => (k.to_string(), 1),
+    })
+}
+
+/// Dosyanın bütün işi bu davranış mı: küçük, yalnızca istemcide çalışan, oyuna içerik eklemeyen bir mod. Tek bir
+/// davranış büyük bir içerik modunda yan etki olabilir; böyle bir dosyada ise modun varlık nedenidir.
+pub(crate) fn single_purpose(classes: usize, client_only: bool, has_content: bool) -> bool {
+    classes > 0 && classes <= SMALL_MOD_UNITS && client_only && !has_content
+}
+
+/// Karar seviyesi: ŞÜPHELİ için birbirinden bağımsız en az iki zayıf işaret gerekir; tek zayıf işaret BİLGİ'ye iner
+/// ve hile sayısına girmez. Masum açıklaması olmayan davranış KESİN'dir. İç dosyalardaki işaretler de sayılır (hile
+/// parçalara bölünüp iç jar'lara dağıtılabilir).
+fn weigh(res: &mut ScanResult, single: bool) {
+    for f in res.findings.iter_mut() {
+        if f.category == "SUPHELI" && STRONG_BEHAVIORS.contains(&f.key.as_str()) {
+            f.category = "KESIN_HILE".to_string();
+            if let Some(i) = f.explain.find("  >> Kesinlik kontrolü") {
+                f.explain.truncate(i);
+            }
+            f.explain.push_str(
+                "  >> Kesinlik kontrolü: hedef seçme, koşul ve kodla vuruş aynı kod zincirinde; bunun masum bir \
+                 açıklaması yok.",
+            );
+        }
+    }
+    let mut fams: BTreeMap<String, u32> = BTreeMap::new();
+    for f in &res.findings {
+        if let Some((k, w)) = weak_family(f) {
+            let e = fams.entry(k).or_insert(0);
+            *e = (*e).max(w);
+        }
+    }
+    let own = !fams.is_empty();
+    let behavior = res
+        .findings
+        .iter()
+        .any(|f| f.category == "SUPHELI" && (behavior_family(&f.key).is_some() || f.key == "crosshair_value_mod"));
+    for n in &res.nested {
+        for f in &n.weak {
+            fams.entry(f.clone()).or_insert(1);
+        }
+    }
+    let mut total: u32 = fams.values().sum();
+    if single && behavior {
+        total += 1;
+    }
+    res.weak = fams.keys().cloned().collect();
+    if total >= 2 {
+        if single && behavior && fams.len() == 1 {
+            for f in res.findings.iter_mut().filter(|f| f.category == "SUPHELI") {
+                f.explain.push_str(
+                    "  >> İkinci işaret: dosya küçük, yalnızca istemcide çalışan ve oyuna içerik eklemeyen bir mod; \
+                     yaptığı asıl iş bu davranış.",
+                );
+            }
+        }
+        if !own {
+            // İşaretlerin hepsi iç dosyalarda
+            let names: StrList = res
+                .nested
+                .iter()
+                .filter(|n| !n.weak.is_empty())
+                .map(|n| format!("{}: {}", n.name, n.weak.join(", ")))
+                .collect();
+            let g: RowGroup = names.iter().take(8).map(|x| rw("hint", "-", x)).collect();
+            addf(
+                res,
+                "nested_weak",
+                "İç dosyalara dağılmış birden çok zayıf işaret",
+                "SUPHELI",
+                "Bu dosyanın içindeki ayrı jar'larda birbirinden bağımsız birden çok zayıf işaret var; hiçbiri tek \
+                 başına kanıt değil ama birlikte elle bakılmalı.",
+                g,
+            );
+        }
+        return;
+    }
+    let mut n = 0;
+    for f in res.findings.iter_mut().filter(|f| f.category == "SUPHELI") {
+        n += 1;
+        f.category = "BILGI".to_string();
+        if let Some(i) = f.explain.find("  >> Kesinlik kontrolü") {
+            f.explain.truncate(i);
+        }
+        f.explain.push_str(&format!(
+            "  >> {WEAK_NOTE}: meşru modlar da benzer kod içerebilir ve dosyada bundan bağımsız ikinci bir işaret yok; \
+             bu yüzden yalnızca BİLGİ, hile sayısına girmez."
+        ));
+    }
+    if n > 0 {
+        res.notes.retain(|x| !x.starts_with("Kesinlik kontrolü:"));
+    }
 }
 
 fn pe_has(data: &[u8], word: &str) -> bool {
@@ -5884,6 +6714,7 @@ fn scan_jar_bytes_raw(
         ));
     }
     apply_prediction_dedup(&mut evp, &class_entries);
+    apply_effect_checks(&mut evp, &class_entries);
     let evs: Vec<&ClassEv> = evp.iter().map(|e| e.as_ref()).collect();
 
     let all_names: StrList = evs.iter().map(|e| e.name.clone()).collect();
@@ -6123,11 +6954,39 @@ fn scan_jar_bytes_raw(
     {
         let mut rows: RowGroup = Vec::new();
         let mut seen_clients: BTreeSet<String> = BTreeSet::new();
+        // Baritone'un kodu sunucu tarafındaki varlıkları (NPC) yürütmek için de çatallanmıştır. Bot, ancak
+        // istemcinin kendi oyuncusunu sürüyorsa oyuncuya avantaj sağlar: istemciye uygulanan bir mixin ya da
+        // istemci oyuncusuna erişen bot kodu aranır. Mixin'ler yalnızca sunucu sınıflarına uygulanıyorsa
+        // istemci botu değildir.
+        let bar: Vec<&&ClassEv> = evs.iter().filter(|e| e.name.starts_with("baritone/")).collect();
+        // Muafiyet kanıt ister: bütün hedefler okunabilir oyun sınıfı olmalı (karartılmış "bib" gibi adların ne
+        // olduğu bilinemez), hiçbiri istemciye ait olmamalı ve en az biri sunucu oyuncusu / dünyası olmalı.
+        let hedef: Vec<&str> = bar
+            .iter()
+            .filter(|e| e.is_mixin)
+            .flat_map(|e| e.targets.iter().map(|t| t.as_str()))
+            .collect();
+        let baritone_client = !(hedef.iter().any(|t| SERVER_WORLD.contains(t))
+            && hedef.iter().all(|t| {
+                (t.starts_with("net/minecraft/") || t.starts_with("com/mojang/"))
+                    && !nms.client_only_classes.contains(*t)
+                    && !starts_any(t, CLIENT_ONLY_PREFIXES)
+            }));
+        if !bar.is_empty() && !baritone_client {
+            res.notes.push(
+                "Doğrulama: Baritone kodunun sunucu tarafı çatalı var (mixin'leri yalnızca sunucu sınıflarına \
+                 uygulanıyor); oyuncunun kendi istemcisini süren bir bot değil — bulgu sayılmadı"
+                    .to_string(),
+            );
+        }
         for e in &evs {
             if !starts_any(&e.name, &nms.known_pfx) {
                 continue;
             }
             for kc in KNOWN_CLIENTS.iter() {
+                if kc.0 == "baritone/" && !baritone_client {
+                    continue;
+                }
                 if e.name.starts_with(kc.0) && !seen_clients.contains(kc.1) {
                     seen_clients.insert(kc.1.to_string());
                     rows.push(rw(
@@ -6257,6 +7116,9 @@ fn scan_jar_bytes_raw(
     } else {
         0.0
     };
+    let mentions_mc = evs
+        .iter()
+        .any(|e| e.strings.iter().any(|s| has_any(&py_lower(s), MC_ONLY_WORDS)));
     let mut mentions_game = false;
     for e in &evs {
         for s in &e.strings {
@@ -6296,6 +7158,7 @@ fn scan_jar_bytes_raw(
         &agent,
         raw_mc,
         mentions_game,
+        mentions_mc,
         obf_ratio,
         &hidden_classes,
         &pe_entries,
@@ -6400,6 +7263,7 @@ fn scan_jar_bytes_raw(
             &client_mixins(&files, &meta),
             has_via,
         );
+        freecam(&mut res, &mod_evs);
         let vn: StrList = mod_evs.iter().flat_map(|e| e.vnotes.iter().cloned()).collect();
         if !vn.is_empty() {
             res.notes.push(format!(
@@ -6491,9 +7355,22 @@ fn scan_jar_bytes_raw(
     res.hide = hide_labels(&res);
     weak_to_notes(&mut res);
     certainty_gate(&mut res, &conceal);
+    demote_general_clicker(&mut res, &mod_evs);
+    demote_unconfirmed_player(&mut res);
+    permitted_flight(&mut res, &mod_evs);
+    let content = files.iter().any(|(n, _)| n.starts_with("data/"));
+    let client_only = (meta.environment.truthy && meta.environment.s == "client")
+        || mod_evs.iter().filter(|e| e.is_mixin).any(|e| {
+            e.targets
+                .iter()
+                .any(|t| starts_any(t, CLIENT_ONLY_PREFIXES) || nms.client_only_classes.contains(t.as_str()))
+        });
+    let outer_n: BTreeSet<&str> = mod_evs.iter().map(|e| first_seg(&e.name, "$")).collect();
+    weigh(&mut res, single_purpose(outer_n.len(), client_only, content));
     if verified_plugin {
         let dropped = res.findings.len();
         res.findings.clear();
+        res.weak.clear();
         res.mixins.clear();
         res.server_plugin = true;
         res.kind = "Sunucu eklentisi (plugin) - içerikten doğrulandı".to_string();
@@ -6525,6 +7402,7 @@ fn scan_jar_bytes_raw(
     if verified_server && !res.server_plugin && !server_has_client_cheat {
         let dropped = res.findings.len();
         res.findings.clear();
+        res.weak.clear();
         res.mixins.clear();
         res.trusted_infra = true;
         res.trust_label = server_label.clone();
@@ -7912,3 +8790,7 @@ mod namespace_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "jar_etki_tests.rs"]
+mod etki_tests;
