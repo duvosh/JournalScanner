@@ -4,10 +4,12 @@ Windows için Minecraft hile tarayıcısı. Dosyaların içini okur, bu yüzden 
 
 [İndir](../../releases) · [Kullanım kılavuzu](KULLANIM.md)
 
+![Açılış ekranı](docs/acilis.png)
+
 | | |
 |:---:|:---:|
-| ![Açılış ekranı](docs/acilis.jpg) | ![Tarama sürerken](docs/tarama.jpg) |
-| ![Tarama sonucu](docs/sonuc.jpg) | ![Bulgu ayrıntısı](docs/bulgu.jpg) |
+| ![Tarama sürerken](docs/tarama.png) | ![Tarama sonucu](docs/sonuc.png) |
+| ![Bulgu listesi](docs/bulgular.png) | ![Bulgu ayrıntısı](docs/ayrinti.png) |
 
 ## Kullanım
 
