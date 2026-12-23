@@ -4,6 +4,11 @@ Windows için Minecraft hile tarayıcısı. Dosyaların içini okur, bu yüzden 
 
 [İndir](../../releases) · [Kullanım kılavuzu](KULLANIM.md)
 
+| | |
+|:---:|:---:|
+| ![Açılış ekranı](docs/acilis.jpg) | ![Tarama sürerken](docs/tarama.jpg) |
+| ![Tarama sonucu](docs/sonuc.jpg) | ![Bulgu ayrıntısı](docs/bulgu.jpg) |
+
 ## Kullanım
 
 `JournalScanner.exe` dosyasını yönetici olarak açıp **Taramayı başlat** düğmesine basın. Tek bir kategoriyi taramak isterseniz menüden seçebilirsiniz. Oyun açıkken tararsanız çalışan Minecraft da kontrol edilir.
